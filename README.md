@@ -32,15 +32,21 @@ amplify play --to "JBL" --to "Sony"
 amplify play --to "Sony"
 ```
 
-Speaker A plays directly and can't be delayed, so this only works if B can be delayed to match A.
+Speaker A plays directly and can't be delayed. Speaker B gets amplify's own delay (about 80 ms)
+on top of its Bluetooth delay, so this only lines up if speaker A is the slower one.
 
 4. While it runs, line the speakers up by ear:
    - `1 120` sets speaker 1's delay to 120 ms
    - `2 +10` / `2 -10` nudges speaker 2
+   - `v 1 80` sets speaker 1's volume to 80%
+   - `s` shows the state of every speaker
    - `q` quits
 
-   Start by adding delay to whichever speaker sounds earlier. Delays are saved per speaker in
-   `%APPDATA%\amplify\delays.txt` and reused next time.
+   Start by adding delay to whichever speaker sounds earlier. Delay and volume are saved per
+   speaker in `%APPDATA%\amplify\settings.txt` and reused next time.
+
+   If a speaker drops out (switched off, out of range), amplify keeps trying to reconnect it
+   every 2 seconds while the others keep playing.
 
 ## macOS
 
@@ -55,4 +61,4 @@ amplify play --source "BlackHole" --to "JBL" --to "Sony"
 
 - Some laptop Bluetooth adapters stutter when streaming to two speakers. A USB Bluetooth dongle for
   the second speaker usually fixes this.
-- Resampling is linear interpolation: fine for listening, not studio quality.
+- amplify adds about 80 ms of its own delay to every speaker, on top of the speaker's own delay.
