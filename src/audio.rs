@@ -13,6 +13,7 @@ use cpal::{
 use crate::engine::{Backend, ErrorSink, Found, OpenError, OpenErrorKind, SourceKind};
 use crate::fanout::FanOut;
 use crate::level::{GainRamp, volume_to_gain};
+use crate::microphone::{Recorder, fold_to_mono};
 use crate::speaker::SpeakerShared;
 use crate::sync::Frame;
 
@@ -225,6 +226,29 @@ impl Backend for CpalBackend {
         stream.play().map_err(|e| cpal_error(name, e))?;
         Ok(stream)
     }
+
+    fn open_microphone(
+        &mut self,
+        found: &Found<CpalDevice>,
+        recorder: Arc<Recorder>,
+        errors: ErrorSink,
+    ) -> Result<Stream, OpenError> {
+        let CpalDevice {
+            device,
+            name,
+            config,
+        } = &found.device;
+        let stream_config = checked_config(name, config)?;
+        let stream = match config.sample_format() {
+            SampleFormat::F32 => build_microphone::<f32>(device, stream_config, recorder, errors),
+            SampleFormat::I16 => build_microphone::<i16>(device, stream_config, recorder, errors),
+            SampleFormat::I32 => build_microphone::<i32>(device, stream_config, recorder, errors),
+            other => return Err(unsupported_format(name, other)),
+        }
+        .map_err(|e| cpal_error(name, e))?;
+        stream.play().map_err(|e| cpal_error(name, e))?;
+        Ok(stream)
+    }
 }
 
 /// Inputs record normally; an output device opened for recording records in loopback mode.
@@ -291,6 +315,32 @@ where
             frames.clear();
             frames.extend(data.chunks(channels).map(to_stereo));
             fanout.push(&frames, now);
+        },
+        move |error| errors.report(error),
+        Some(OPEN_TIMEOUT),
+    )
+}
+
+fn build_microphone<T>(
+    device: &Device,
+    config: StreamConfig,
+    recorder: Arc<Recorder>,
+    errors: ErrorSink,
+) -> Result<Stream, cpal::Error>
+where
+    T: SizedSample,
+    f32: FromSample<T>,
+{
+    let channels = config.channels as usize;
+    // One second of room, so the callback never needs to grow it.
+    let mut mono: Vec<f32> = Vec::with_capacity(config.sample_rate as usize);
+    device.build_input_stream::<T, _, _>(
+        config,
+        move |data: &[T], _| {
+            let now = Instant::now();
+            mono.clear();
+            mono.extend(data.chunks(channels).map(fold_to_mono));
+            recorder.record(&mono, now);
         },
         move |error| errors.report(error),
         Some(OPEN_TIMEOUT),

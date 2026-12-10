@@ -1,7 +1,11 @@
 mod audio;
+#[allow(dead_code)] // shared with examples/latency_probe.rs, which uses items the app does not
+mod calibrate;
+
 mod engine;
 mod fanout;
 mod level;
+mod microphone;
 mod profiles;
 mod resample;
 mod speaker;
@@ -13,12 +17,19 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 use audio::DeviceList;
-use engine::{DeviceState, Engine, EngineConfig, LogLevel, SpeakerConfig, Status};
+use engine::{
+    CalibrationResult, CalibrationState, DeviceState, Engine, EngineConfig, Heard, LogLevel,
+    SpeakerConfig, SpeakerStatus, Status,
+};
 use profiles::Settings;
 
 /// How often new log lines (state changes) are printed while waiting for input.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_VOLUME_PERCENT: u32 = 100;
+/// Loudest test sound `c` accepts: +12 dB is about full scale; the engine clamps there.
+const MAX_TEST_LEVEL_DB: f32 = 12.0;
+/// Calibration progress is printed at every quarter.
+const PROGRESS_STEPS: f32 = 4.0;
 
 const USAGE: &str = "\
 amplify - play your computer's audio on several speakers at once
@@ -26,11 +37,19 @@ amplify - play your computer's audio on several speakers at once
 USAGE:
   amplify list
       Show audio devices.
-  amplify play --to <speaker> --to <speaker> [--source <device>] [--no-keepalive]
+  amplify play --to <speaker> --to <speaker> [--source <device>] [--mic <device>] [--no-keepalive]
       Copy audio to each speaker. Names can be any unique part of the device name.
       --source defaults to the Windows default output (recorded in loopback mode).
       On macOS, pass a loopback input such as BlackHole.
+      --mic: microphone for the `c` command, which lines the speakers up automatically.
+      Any input, or an output recorded in loopback. Place it where you listen.
       --no-keepalive: don't keep a silent stream open on the source while recording it.";
+
+const NO_MICROPHONE_HELP: &str = "\
+To calibrate, start amplify with a microphone, for example
+  amplify play --to JBL --to Sony --mic Microphone
+and place the microphone where you listen. Every speaker then plays a short sweep in
+turn, and amplify sets the delays so they all arrive together.";
 
 #[cfg(not(debug_assertions))]
 const COMMANDS_HELP: &str = "\
@@ -39,6 +58,8 @@ Commands (type, then Enter):
   <n> +<ms>    add delay, e.g. `2 +10`
   <n> -<ms>    remove delay, e.g. `2 -10`
   v <n> <%>    set volume of speaker n, 0 to 100, e.g. `v 1 80`
+  c [dB]       calibrate the delays with the microphone (--mic); dB makes
+               the test sound quieter, e.g. `c -20`
   s            show status
   q            quit";
 
@@ -49,6 +70,8 @@ Commands (type, then Enter):
   <n> +<ms>    add delay, e.g. `2 +10`
   <n> -<ms>    remove delay, e.g. `2 -10`
   v <n> <%>    set volume of speaker n, 0 to 100, e.g. `v 1 80`
+  c [dB]       calibrate the delays with the microphone (--mic); dB makes
+               the test sound quieter, e.g. `c -20`
   s            show status
   q            quit
 Debug build only:
@@ -59,6 +82,7 @@ Debug build only:
 struct PlayArgs {
     source: Option<String>,
     speakers: Vec<String>,
+    microphone: Option<String>,
     keep_alive: bool,
 }
 
@@ -77,6 +101,10 @@ enum Command {
     SetVolume {
         index: usize,
         percent: u32,
+    },
+    /// Test sound level relative to the built-in one.
+    Calibrate {
+        level_db: f32,
     },
     #[cfg(debug_assertions)]
     LoseSpeaker {
@@ -112,6 +140,7 @@ fn parse_play_args(args: &[String]) -> Result<PlayArgs, String> {
     let mut play = PlayArgs {
         source: None,
         speakers: Vec::new(),
+        microphone: None,
         keep_alive: true,
     };
     let mut iter = args.iter();
@@ -120,6 +149,7 @@ fn parse_play_args(args: &[String]) -> Result<PlayArgs, String> {
         match flag.as_str() {
             "--to" => play.speakers.push(iter.next().ok_or_else(value)?.clone()),
             "--source" => play.source = Some(iter.next().ok_or_else(value)?.clone()),
+            "--mic" => play.microphone = Some(iter.next().ok_or_else(value)?.clone()),
             "--no-keepalive" => play.keep_alive = false,
             other => return Err(format!("unknown option {other}\n\n{USAGE}")),
         }
@@ -183,7 +213,13 @@ fn default_source(devices: &DeviceList) -> Result<String, String> {
 }
 
 fn play(args: PlayArgs) -> Result<(), String> {
-    let (source, speakers) = resolve_names(&audio::list_devices()?, &args)?;
+    let devices = audio::list_devices()?;
+    let (source, speakers) = resolve_names(&devices, &args)?;
+    // Any device that can be recorded, like the source.
+    let microphone = match &args.microphone {
+        Some(query) => Some(audio::match_device_name(&devices.all(), query)?),
+        None => None,
+    };
     let settings_path = profiles::default_path()?;
     let (mut settings, warnings) = profiles::load(&settings_path)?;
     for warning in warnings {
@@ -207,11 +243,15 @@ fn play(args: PlayArgs) -> Result<(), String> {
     });
 
     println!("Source: {source}");
+    if let Some(microphone) = &microphone {
+        println!("Microphone: {microphone}");
+    }
     print_delays(&engine.status());
     println!("{COMMANDS_HELP}");
 
     let lines = read_lines_in_background();
     let mut log_seen = 0;
+    let mut calibration_seen = CalibrationSeen::default();
     let result = loop {
         match lines.recv_timeout(POLL_INTERVAL) {
             Ok(Ok(line)) => {
@@ -219,6 +259,7 @@ fn play(args: PlayArgs) -> Result<(), String> {
                     engine: &engine,
                     speaker_count: speakers.len(),
                     settings_path: &settings_path,
+                    microphone: microphone.as_deref(),
                 };
                 if run_line(&session, &line, &mut settings, &mut log_seen) {
                     break Ok(());
@@ -229,7 +270,14 @@ fn play(args: PlayArgs) -> Result<(), String> {
             // End of input.
             Err(RecvTimeoutError::Disconnected) => break Ok(()),
         }
-        print_new_log(&engine.status(), &mut log_seen);
+        let status = engine.status();
+        print_new_log(&status, &mut log_seen);
+        report_calibration(
+            &status,
+            &mut calibration_seen,
+            &mut settings,
+            &settings_path,
+        );
     };
     engine.stop();
     result
@@ -256,6 +304,8 @@ struct Session<'a> {
     engine: &'a Engine,
     speaker_count: usize,
     settings_path: &'a Path,
+    /// Exact name of the calibration microphone (`--mic`).
+    microphone: Option<&'a str>,
 }
 
 /// Runs one typed line. Returns true to quit.
@@ -267,6 +317,7 @@ fn run_line(session: &Session, line: &str, settings: &mut Settings, log_seen: &m
         engine,
         speaker_count,
         settings_path,
+        microphone,
     } = *session;
     // Exactly one `status()` per command that prints levels: reading it resets the peaks.
     let command = match parse_command(line, speaker_count) {
@@ -276,6 +327,14 @@ fn run_line(session: &Session, line: &str, settings: &mut Settings, log_seen: &m
             return false;
         }
     };
+    let changes_settings = matches!(
+        command,
+        Command::SetDelay { .. } | Command::AdjustDelay { .. } | Command::SetVolume { .. }
+    );
+    if changes_settings && calibrating(engine) {
+        println!("Wait for the calibration to finish (or quit to cancel it).");
+        return false;
+    }
     match command {
         Command::Quit => return true,
         Command::Status => print_status(&engine.status(), log_seen),
@@ -296,6 +355,16 @@ fn run_line(session: &Session, line: &str, settings: &mut Settings, log_seen: &m
             save_speaker(engine, index, settings, settings_path);
             print_volume(&engine.status(), index);
         }
+        Command::Calibrate { level_db } => match microphone {
+            None => println!("{NO_MICROPHONE_HELP}"),
+            Some(name) => {
+                println!(
+                    "Calibrating with \"{name}\": each speaker plays a short sweep in turn. \
+                     Keep the room quiet."
+                );
+                engine.start_calibration(name.to_string(), db_to_gain(level_db));
+            }
+        },
         #[cfg(debug_assertions)]
         Command::LoseSpeaker { index } => engine.simulate_speaker_loss(index),
         #[cfg(debug_assertions)]
@@ -304,17 +373,115 @@ fn run_line(session: &Session, line: &str, settings: &mut Settings, log_seen: &m
     false
 }
 
+/// While calibrating, every delay is 0 for the measurement: changing or saving one then
+/// would end up wrong.
+fn calibrating(engine: &Engine) -> bool {
+    matches!(
+        engine.status().calibration.state,
+        CalibrationState::Running { .. }
+    )
+}
+
 /// Stores the speaker's current delay and volume. A failed save is reported but does
 /// not stop playback.
 fn save_speaker(engine: &Engine, index: usize, settings: &mut Settings, path: &Path) {
     let status = engine.status();
-    let speaker = &status.speakers[index];
+    remember(settings, &status.speakers[index]);
+    save_settings(settings, path);
+}
+
+fn remember(settings: &mut Settings, speaker: &SpeakerStatus) {
     let saved = settings.speakers.entry(speaker.name.clone()).or_default();
     saved.delay_ms = speaker.delay_ms;
     saved.volume = speaker.volume;
+}
+
+fn save_settings(settings: &Settings, path: &Path) {
     if let Err(e) = profiles::save(path, settings) {
         eprintln!("warning: could not save settings: {e}");
     }
+}
+
+/// What has been printed about the latest calibration run.
+#[derive(Default)]
+struct CalibrationSeen {
+    run: u64,
+    /// Quarters of progress already printed.
+    steps: u32,
+    finished: bool,
+}
+
+/// Prints calibration progress sparingly and, once per run, the result; a finished run's
+/// delays are then saved (all speakers, one save). A failure is printed by the log.
+fn report_calibration(
+    status: &Status,
+    seen: &mut CalibrationSeen,
+    settings: &mut Settings,
+    path: &Path,
+) {
+    let calibration = &status.calibration;
+    if calibration.run != seen.run {
+        *seen = CalibrationSeen {
+            run: calibration.run,
+            ..CalibrationSeen::default()
+        };
+    }
+    if seen.finished {
+        return;
+    }
+    match &calibration.state {
+        CalibrationState::Idle => {}
+        CalibrationState::Running { progress } => {
+            let steps = (progress * PROGRESS_STEPS) as u32;
+            if steps > seen.steps && (steps as f32) < PROGRESS_STEPS {
+                println!("Calibration: {}%", steps * 100 / PROGRESS_STEPS as u32);
+                seen.steps = steps;
+            }
+        }
+        CalibrationState::Done(result) => {
+            seen.finished = true;
+            print_calibration(status, result);
+            for speaker in &status.speakers {
+                remember(settings, speaker);
+            }
+            save_settings(settings, path);
+            print_delays(status);
+        }
+        CalibrationState::Failed { .. } => seen.finished = true,
+    }
+}
+
+fn print_calibration(status: &Status, result: &CalibrationResult) {
+    println!("Calibration result:");
+    for (i, (speaker, measured)) in status.speakers.iter().zip(&result.speakers).enumerate() {
+        let delay = format!(
+            "delay {} -> {} ms",
+            measured.old_delay_ms, measured.new_delay_ms
+        );
+        match &measured.heard {
+            Heard::Yes { latency_ms } => {
+                println!(
+                    "  {}. {}  latency {latency_ms:.1} ms  {delay}",
+                    i + 1,
+                    speaker.name
+                )
+            }
+            Heard::No { reason } => {
+                println!(
+                    "  {}. {}  not heard: {reason}  {delay}",
+                    i + 1,
+                    speaker.name
+                )
+            }
+        }
+    }
+    if !result.applied {
+        println!("Fewer than two speakers were heard, so every delay was kept.");
+    }
+}
+
+fn db_to_gain(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
 }
 
 fn parse_command(line: &str, speaker_count: usize) -> Result<Command, String> {
@@ -323,6 +490,8 @@ fn parse_command(line: &str, speaker_count: usize) -> Result<Command, String> {
         ["q"] => Ok(Command::Quit),
         ["s"] => Ok(Command::Status),
         ["v", number, percent] => parse_volume(number, percent, speaker_count),
+        ["c"] => Ok(Command::Calibrate { level_db: 0.0 }),
+        ["c", db] => parse_level(db),
         #[cfg(debug_assertions)]
         ["lose", "source"] => Ok(Command::LoseSource),
         #[cfg(debug_assertions)]
@@ -353,6 +522,16 @@ fn parse_delay(number: &str, amount: &str, speaker_count: usize) -> Result<Comma
         let ms = amount.parse::<u32>().map_err(|_| bad_amount())?;
         Ok(Command::SetDelay { index, ms })
     }
+}
+
+fn parse_level(db: &str) -> Result<Command, String> {
+    db.parse::<f32>()
+        .ok()
+        .filter(|db| db.is_finite() && *db <= MAX_TEST_LEVEL_DB)
+        .map(|level_db| Command::Calibrate { level_db })
+        .ok_or_else(|| {
+            format!("test sound level must be dB up to {MAX_TEST_LEVEL_DB}, e.g. `c -20`")
+        })
 }
 
 fn parse_volume(number: &str, percent: &str, speaker_count: usize) -> Result<Command, String> {
@@ -477,6 +656,7 @@ mod tests {
         PlayArgs {
             source: source.map(str::to_string),
             speakers: args(speakers),
+            microphone: None,
             keep_alive: true,
         }
     }
@@ -523,6 +703,29 @@ mod tests {
             })
         );
         assert_eq!(parse_command("s", 2), Ok(Command::Status));
+    }
+
+    #[test]
+    fn parses_calibrate_command() {
+        assert_eq!(
+            parse_command("c", 2),
+            Ok(Command::Calibrate { level_db: 0.0 })
+        );
+        assert_eq!(
+            parse_command("c -40", 2),
+            Ok(Command::Calibrate { level_db: -40.0 })
+        );
+        assert!(parse_command("c loud", 2).is_err());
+        assert!(parse_command("c 20", 2).is_err());
+        assert!((db_to_gain(-20.0) - 0.1).abs() < 1e-6);
+        assert_eq!(db_to_gain(0.0), 1.0);
+    }
+
+    #[test]
+    fn mic_option_takes_a_device() {
+        let play = parse_play_args(&args(&["--to", "JBL", "--mic", "USB"])).unwrap();
+        assert_eq!(play.microphone.as_deref(), Some("USB"));
+        assert!(parse_play_args(&args(&["--to", "JBL", "--mic"])).is_err());
     }
 
     #[test]

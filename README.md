@@ -48,6 +48,16 @@ on top of its Bluetooth delay, so this only lines up if speaker A is the slower 
    If a speaker drops out (switched off, out of range), amplify keeps trying to reconnect it
    every 2 seconds while the others keep playing.
 
+5. Or let amplify line them up with a microphone. Start with `--mic`:
+
+   ```
+   amplify play --to "JBL" --to "Sony" --mic "Microphone"
+   ```
+
+   Put the microphone where you listen, keep the room quiet and type `c`. Each speaker plays a
+   short chirp in turn (about 8 seconds for two speakers). amplify measures how late each one
+   arrives, sets the delays and saves them. `c -20` plays the chirp 20 dB quieter.
+
 ## macOS
 
 macOS can't record system audio directly. Install a loopback device such as BlackHole, set it as

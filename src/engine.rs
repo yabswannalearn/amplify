@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 use cpal::ErrorKind;
 
 use crate::audio::CpalBackend;
-use crate::fanout::FanOut;
+use crate::calibrate::{Detection, NotHeard, SlotPlan, TEST_SOUND_PEAK, new_delays};
+use crate::fanout::{ArmedPlan, FanOut, PlanProgress};
+use crate::microphone::Recorder;
 use crate::speaker::SpeakerShared;
 
 /// How often a missing or lost device is looked for again.
@@ -26,6 +28,20 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const REFRESH_INTERVAL: Duration = Duration::from_millis(100);
 /// Log lines kept for readers; older ones are dropped.
 const LOG_CAPACITY: usize = 100;
+
+/// A calibration fails if the microphone delivers nothing within this time after opening.
+const MICROPHONE_START_TIMEOUT: Duration = Duration::from_secs(3);
+/// A calibration fails if the plan and its recording take this much longer than planned.
+const CALIBRATION_STALL_MARGIN: Duration = Duration::from_secs(3);
+/// Recording room before the plan starts: the wait between the microphone's first audio
+/// and the first source block after arming, with a wide margin.
+const PRE_ROLL_SECONDS: f64 = 2.0;
+/// The microphone records this long past the plan's end before the analysis starts, so
+/// a late microphone or a small timing error cannot cut off the last slot.
+const RECORD_TAIL_SECONDS: f64 = 0.1;
+/// Callback times of the source (or the microphone) that disagree by more than this mean
+/// the stream skipped audio, which would shift the test sounds after it.
+const MAX_TIMELINE_SPREAD: Duration = Duration::from_millis(40);
 
 // ---------------------------------------------------------------------------------------
 // Public API
@@ -110,6 +126,57 @@ pub struct Status {
     pub speakers: Vec<SpeakerStatus>,
     /// The most recent log lines, oldest first.
     pub log: Vec<LogLine>,
+    pub calibration: CalibrationStatus,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalibrationStatus {
+    /// Number of the latest calibration run: 0 before the first, then 1, 2, ... `state`
+    /// belongs to this run, so a frontend acts on a `Done` exactly once by remembering the
+    /// last run it handled.
+    pub run: u64,
+    pub state: CalibrationState,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CalibrationState {
+    Idle,
+    /// `progress` runs from 0.0 to 1.0 over the test sounds.
+    Running {
+        progress: f32,
+    },
+    /// The new delays are already in effect (see `CalibrationResult::applied`).
+    Done(CalibrationResult),
+    /// Every delay was restored to what it was before the run.
+    Failed {
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalibrationResult {
+    /// One per speaker, in configuration order.
+    pub speakers: Vec<SpeakerCalibration>,
+    /// False when fewer than two speakers were heard: there was nothing to align, so every
+    /// delay was restored (heard latencies are still reported).
+    pub applied: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpeakerCalibration {
+    pub heard: Heard,
+    pub old_delay_ms: u32,
+    /// Equal to `old_delay_ms` when the speaker was not heard or nothing was applied.
+    pub new_delay_ms: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Heard {
+    /// Time from the source to the microphone with every delay at 0, in ms. Includes an
+    /// offset shared by every speaker: only the differences between speakers mean something.
+    Yes { latency_ms: f64 },
+    /// Why not, in plain words.
+    No { reason: String },
 }
 
 /// Handle to a running engine. Cheap to call from a UI thread; `Send` and `Sync`.
@@ -177,6 +244,22 @@ impl Engine {
         }
     }
 
+    /// Measures every speaker's latency with the test sound and the microphone `microphone`
+    /// (exact device name: an input, or an output recorded in loopback), then sets the
+    /// delays that align them. `level` scales the test sound (1.0 = the built-in level).
+    /// Returns at once; follow it in `status().calibration`. Ignored (and logged) while a
+    /// run is already going. While it runs, every delay is 0 and the end of the run sets
+    /// them, so a frontend should not change (or save) delays until it is over.
+    pub fn start_calibration(&self, microphone: String, level: f32) {
+        self.send(Message::StartCalibration { microphone, level });
+    }
+
+    /// Stops a running calibration and restores every delay. Nothing happens if none runs.
+    #[allow(dead_code)] // for frontends; the CLI has no cancel command (quitting cancels)
+    pub fn cancel_calibration(&self) {
+        self.send(Message::CancelCalibration);
+    }
+
     /// Debug builds only: drops the source stream as if the device had gone, so the real
     /// reconnect path can be exercised without unplugging anything.
     #[cfg(debug_assertions)]
@@ -200,7 +283,6 @@ impl Engine {
         drop(self);
     }
 
-    #[cfg(debug_assertions)]
     fn send(&self, message: Message) {
         if self.events.send(message).is_err() {
             self.shared
@@ -237,6 +319,11 @@ fn mark_engine_dead(status: &mut Status) {
     status.source.state = dead.clone();
     for speaker in &mut status.speakers {
         speaker.state = dead.clone();
+    }
+    if matches!(status.calibration.state, CalibrationState::Running { .. }) {
+        status.calibration.state = CalibrationState::Failed {
+            reason: "engine stopped unexpectedly".into(),
+        };
     }
 }
 
@@ -319,6 +406,13 @@ pub trait Backend {
         found: &Found<Self::Device>,
         errors: ErrorSink,
     ) -> Result<Self::Stream, OpenError>;
+    /// The calibration microphone (found with `find_source`): records mono into `recorder`.
+    fn open_microphone(
+        &mut self,
+        found: &Found<Self::Device>,
+        recorder: Arc<Recorder>,
+        errors: ErrorSink,
+    ) -> Result<Self::Stream, OpenError>;
 }
 
 /// What a stream's error means for the engine.
@@ -398,6 +492,11 @@ pub enum Message {
     },
     #[cfg(debug_assertions)]
     SimulateLoss(Role),
+    StartCalibration {
+        microphone: String,
+        level: f32,
+    },
+    CancelCalibration,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -405,6 +504,8 @@ pub enum Role {
     Source,
     KeepAlive,
     Speaker(usize),
+    /// Open only while a calibration runs.
+    Microphone,
 }
 
 /// Identifies one opened stream, so errors from a stream that was already replaced are ignored.
@@ -427,6 +528,7 @@ struct Published {
     buffered_ms: Vec<f32>,
     log: VecDeque<LogLine>,
     next_seq: u64,
+    calibration: CalibrationStatus,
 }
 
 #[derive(Clone)]
@@ -456,6 +558,10 @@ impl Shared {
                 buffered_ms: vec![0.0; config.speakers.len()],
                 log: VecDeque::new(),
                 next_seq: 1,
+                calibration: CalibrationStatus {
+                    run: 0,
+                    state: CalibrationState::Idle,
+                },
             }),
             fanout: Arc::new(FanOut::new(speakers)),
             source_xruns: Arc::new(AtomicU64::new(0)),
@@ -513,6 +619,7 @@ impl Shared {
             source,
             speakers,
             log: published.log.iter().cloned().collect(),
+            calibration: published.calibration.clone(),
         }
     }
 }
@@ -606,6 +713,33 @@ struct Core<B: Backend> {
     keep_alive: KeepAlive<B::Stream>,
     speakers: Vec<SpeakerLink<B::Stream>>,
     next_generation: u64,
+    /// The calibration in progress, if any.
+    calibration: Option<CalibrationRun<B::Stream>>,
+    calibration_status: CalibrationStatus,
+}
+
+/// A calibration in progress. Dropping it closes the microphone.
+struct CalibrationRun<S> {
+    microphone: S,
+    generation: u64,
+    microphone_name: String,
+    recorder: Arc<Recorder>,
+    microphone_xruns: Arc<AtomicU64>,
+    /// Built when the run starts; handed to the capture side when it is armed.
+    plan: Option<SlotPlan>,
+    level: f32,
+    source_rate: u32,
+    /// Speakers that were playing when the run started; the others cannot be heard.
+    playing: Vec<bool>,
+    /// Delays before the run, saved when they are set to 0 (empty until then).
+    old_delays: Vec<u32>,
+    /// Xrun counts of the microphone and the source when the plan was armed: a dropout
+    /// after that shifts the test sounds. (cpal reports a capture discontinuity as an xrun.)
+    xruns_at_arm: (u64, u64),
+    armed: bool,
+    /// When the current phase (waiting for the microphone, or the plan) times out. `None`
+    /// until the first step after opening, so a slow open does not count against it.
+    deadline: Option<Instant>,
 }
 
 impl<B: Backend> Core<B> {
@@ -637,6 +771,11 @@ impl<B: Backend> Core<B> {
                 })
                 .collect(),
             next_generation: 1,
+            calibration: None,
+            calibration_status: CalibrationStatus {
+                run: 0,
+                state: CalibrationState::Idle,
+            },
         }
     }
 
@@ -697,6 +836,10 @@ impl<B: Backend> Core<B> {
             }
             #[cfg(debug_assertions)]
             Message::SimulateLoss(role) => self.simulate_loss(role, now),
+            Message::StartCalibration { microphone, level } => {
+                self.start_calibration(microphone, level)
+            }
+            Message::CancelCalibration => self.fail_calibration("cancelled".into()),
         }
         self.publish();
     }
@@ -704,6 +847,7 @@ impl<B: Backend> Core<B> {
     /// Housekeeping plus at most one device open.
     fn step(&mut self, now: Instant) {
         self.fail_poisoned_speakers();
+        self.calibration_step(now);
         if let Some(role) = self.first_due(now) {
             self.attempt(role, now);
         }
@@ -715,14 +859,17 @@ impl<B: Backend> Core<B> {
             .keep_alive_wanted()
             .then_some(self.keep_alive.retry_at)
             .flatten();
+        let calibration = self.calibration.as_ref().and_then(|run| run.deadline);
         std::iter::once(self.source.retry_at)
             .chain(std::iter::once(keep_alive))
+            .chain(std::iter::once(calibration))
             .chain(self.speakers.iter().map(|s| s.link.retry_at))
             .flatten()
             .min()
     }
 
     fn shutdown(mut self) {
+        self.fail_calibration("the engine stopped".into());
         // Capture first, so nothing is pushed into buffers whose speakers are closing.
         self.source.stream = None;
         self.keep_alive.stream = None;
@@ -755,6 +902,8 @@ impl<B: Backend> Core<B> {
         let result = match role {
             Role::Source => self.open_source(),
             Role::KeepAlive => return self.attempt_keep_alive(now),
+            Role::Microphone => unreachable!("the microphone is never retried"),
+
             Role::Speaker(index) => self.open_speaker(index),
         };
         match result {
@@ -876,6 +1025,7 @@ impl<B: Backend> Core<B> {
     fn simulate_loss(&mut self, role: Role, now: Instant) {
         let playing = match role {
             Role::KeepAlive => self.keep_alive.stream.is_some(),
+            Role::Microphone => self.calibration.is_some(),
             _ => self.link_mut(role).stream.is_some(),
         };
         if !playing {
@@ -900,11 +1050,13 @@ impl<B: Backend> Core<B> {
                 );
             }
             Role::Source => {
+                self.fail_calibration("the source was lost".into());
                 self.keep_alive.stream = None;
                 self.keep_alive.retry_at = None;
                 self.source.stream = None;
                 self.retry_later(role, reason, now);
             }
+            Role::Microphone => self.fail_calibration(format!("the microphone was {reason}")),
             Role::Speaker(index) => {
                 self.speakers[index].link.stream = None;
                 self.retry_later(role, reason, now);
@@ -964,6 +1116,7 @@ impl<B: Backend> Core<B> {
             // The keep-alive has no state of its own to show; it belongs to the source.
             Role::Source | Role::KeepAlive => &mut self.source,
             Role::Speaker(index) => &mut self.speakers[index].link,
+            Role::Microphone => unreachable!("the microphone has no device link"),
         }
     }
 
@@ -974,6 +1127,10 @@ impl<B: Backend> Core<B> {
                 self.keep_alive.stream.is_some() && self.keep_alive.generation == stream.generation
             }
             Role::Speaker(index) => self.speakers[index].link.holds(stream),
+            Role::Microphone => self
+                .calibration
+                .as_ref()
+                .is_some_and(|run| run.generation == stream.generation),
         }
     }
 
@@ -986,6 +1143,10 @@ impl<B: Backend> Core<B> {
                 index + 1,
                 self.speakers[index].link.name
             ),
+            Role::Microphone => match &self.calibration {
+                Some(run) => format!("Microphone \"{}\"", run.microphone_name),
+                None => "Microphone".into(),
+            },
         }
     }
 
@@ -998,7 +1159,7 @@ impl<B: Backend> Core<B> {
     fn error_sink(&self, role: Role, generation: u64) -> ErrorSink {
         let xruns = match role {
             Role::Source => Some(self.shared.source_xruns.clone()),
-            Role::KeepAlive => None,
+            Role::KeepAlive | Role::Microphone => None,
             Role::Speaker(index) => Some(self.shared.fanout.speakers()[index].xruns.clone()),
         };
         ErrorSink {
@@ -1026,6 +1187,370 @@ impl<B: Backend> Core<B> {
         published.source = view(&self.source);
         published.speakers = self.speakers.iter().map(|s| view(&s.link)).collect();
         published.buffered_ms = buffered_ms;
+        published.calibration = self.calibration_status.clone();
+    }
+
+    // ----- calibration -----
+
+    /// Opens the microphone and waits for its audio; `calibration_step` does the rest.
+    fn start_calibration(&mut self, microphone: String, level: f32) {
+        if self.calibration.is_some() {
+            self.shared.log(
+                LogLevel::Warning,
+                "Calibration is already running; request ignored".into(),
+            );
+            return;
+        }
+        self.calibration_status = CalibrationStatus {
+            run: self.calibration_status.run + 1,
+            state: CalibrationState::Running { progress: 0.0 },
+        };
+        match self.open_calibration(microphone, level) {
+            Ok(run) => {
+                self.shared.log(
+                    LogLevel::Info,
+                    format!(
+                        "Calibration: listening on \"{}\" ({} Hz)",
+                        run.microphone_name,
+                        run.recorder.sample_rate()
+                    ),
+                );
+                self.calibration = Some(run);
+            }
+            Err(reason) => self.conclude_calibration(&[], Err(reason)),
+        }
+    }
+
+    fn open_calibration(
+        &mut self,
+        microphone: String,
+        level: f32,
+    ) -> Result<CalibrationRun<B::Stream>, String> {
+        if !level.is_finite() || level < 0.0 {
+            return Err(format!("invalid test sound level {level}"));
+        }
+        // The test sound must not clip.
+        let level = level.min(1.0 / TEST_SOUND_PEAK);
+        let source_rate = match (&self.source.stream, self.source.sample_rate) {
+            (Some(_), Some(rate)) => rate,
+            _ => return Err("the source is not recording".into()),
+        };
+        let playing: Vec<bool> = self
+            .speakers
+            .iter()
+            .map(|s| s.link.stream.is_some())
+            .collect();
+        if !playing.contains(&true) {
+            return Err("no speaker is playing".into());
+        }
+        let not_opened = |e: OpenError| format!("microphone \"{microphone}\": {}", e.message);
+        let (found, _kind) = self
+            .backend
+            .find_source(&microphone, None)
+            .map_err(not_opened)?;
+        let plan = SlotPlan::new(self.speakers.len(), source_rate);
+        let plan_seconds = plan.total_frames() as f64 / source_rate as f64;
+        let capacity =
+            (PRE_ROLL_SECONDS + plan_seconds + RECORD_TAIL_SECONDS) * found.sample_rate as f64;
+        let recorder = Arc::new(Recorder::new(found.sample_rate, capacity.ceil() as usize));
+        let generation = self.new_generation();
+        let mut errors = self.error_sink(Role::Microphone, generation);
+        let microphone_xruns = Arc::new(AtomicU64::new(0));
+        errors.xruns = Some(microphone_xruns.clone());
+        let stream = self
+            .backend
+            .open_microphone(&found, recorder.clone(), errors)
+            .map_err(not_opened)?;
+        Ok(CalibrationRun {
+            microphone: stream,
+            generation,
+            microphone_name: microphone,
+            recorder,
+            microphone_xruns,
+            plan: Some(plan),
+            level,
+            source_rate,
+            playing,
+            old_delays: Vec::new(),
+            xruns_at_arm: (0, 0),
+            armed: false,
+            deadline: None,
+        })
+    }
+
+    fn calibration_step(&mut self, now: Instant) {
+        let Some(run) = &mut self.calibration else {
+            return;
+        };
+        let deadline = *run.deadline.get_or_insert(now + MICROPHONE_START_TIMEOUT);
+        if !run.armed {
+            if run.recorder.received() > 0 {
+                self.arm_calibration(now);
+            } else if now >= deadline {
+                self.fail_calibration("the microphone delivers no audio".into());
+            }
+            return;
+        }
+        let Some(progress) = self.shared.fanout.plan_progress() else {
+            return self.fail_calibration("internal error: the test sounds were disarmed".into());
+        };
+        let fraction = (progress.delivered as f64 / progress.total as f64).min(1.0);
+        self.calibration_status.state = CalibrationState::Running {
+            progress: fraction as f32,
+        };
+        if progress.finished && self.microphone_has_plan(&progress) {
+            self.complete_calibration();
+        } else if now >= deadline {
+            let reason = if progress.finished {
+                "the microphone stopped delivering audio"
+            } else {
+                "the source stopped delivering audio"
+            };
+            self.fail_calibration(reason.into());
+        }
+    }
+
+    /// The microphone delivers: remember the delays, set them to 0 for the measurement
+    /// and let the capture side play the test sounds from its next block on.
+    fn arm_calibration(&mut self, now: Instant) {
+        let Some(run) = &mut self.calibration else {
+            return;
+        };
+        let Some(plan) = run.plan.take() else {
+            return;
+        };
+        let speakers = self.shared.fanout.speakers();
+        run.old_delays = speakers.iter().map(|s| s.delay_ms()).collect();
+        for speaker in speakers {
+            speaker.set_delay_ms(0);
+        }
+        let plan_seconds = plan.total_frames() as f64 / run.source_rate as f64;
+        let plan_duration = Duration::from_secs_f64(plan_seconds);
+        run.deadline = Some(now + plan_duration + CALIBRATION_STALL_MARGIN);
+        run.armed = true;
+        run.xruns_at_arm = (
+            run.microphone_xruns.load(Ordering::Relaxed),
+            self.shared.source_xruns.load(Ordering::Relaxed),
+        );
+        self.shared
+            .fanout
+            .arm(ArmedPlan::new(plan, run.source_rate, run.level));
+        self.shared.log(
+            LogLevel::Info,
+            format!(
+                "Calibration: playing test sounds for {plan_seconds:.1} s; keep the room quiet"
+            ),
+        );
+    }
+
+    /// The microphone has recorded the whole plan plus the tail.
+    fn microphone_has_plan(&self, progress: &PlanProgress) -> bool {
+        let Some(run) = &self.calibration else {
+            return false;
+        };
+        let rate = run.recorder.sample_rate() as f64;
+        let Some(plan_start) = plan_start(progress, &run.recorder) else {
+            return false;
+        };
+        let plan_seconds = progress.total as f64 / run.source_rate as f64;
+        let needed = plan_start + (plan_seconds + RECORD_TAIL_SECONDS) * rate;
+        run.recorder.received() as f64 >= needed
+    }
+
+    fn complete_calibration(&mut self) {
+        let Some(run) = self.calibration.take() else {
+            return;
+        };
+        let CalibrationRun {
+            microphone,
+            recorder,
+            microphone_xruns,
+            playing,
+            old_delays,
+            xruns_at_arm,
+            ..
+        } = run;
+        drop(microphone); // the recording is complete: close the microphone at once
+        let Some(armed) = self.shared.fanout.disarm() else {
+            let reason = "internal error: the test sounds were disarmed".into();
+            return self.conclude_calibration(&old_delays, Err(reason));
+        };
+        self.log_calibration_timing(&armed, &recorder);
+        let xruns = (
+            microphone_xruns.load(Ordering::Relaxed),
+            self.shared.source_xruns.load(Ordering::Relaxed),
+        );
+        let outcome = if xruns.0 != xruns_at_arm.0 {
+            Err("the microphone dropped audio; try again".into())
+        } else if xruns.1 != xruns_at_arm.1 {
+            Err("the source dropped audio; try again".into())
+        } else {
+            analyse(&armed, &recorder, &playing, &old_delays)
+        };
+        self.conclude_calibration(&old_delays, outcome);
+    }
+
+    /// For live tests: where the plan landed in the recording and how regular both
+    /// streams' callbacks were.
+    fn log_calibration_timing(&self, armed: &ArmedPlan, recorder: &Recorder) {
+        let progress = armed.progress();
+        let start = plan_start(&progress, recorder).unwrap_or(f64::NAN);
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        self.shared.log(
+            LogLevel::Info,
+            format!(
+                "Calibration timing: plan starts at {:.3} s into the recording; \
+                 callback spread {:.1} ms (source), {:.1} ms (microphone)",
+                start / recorder.sample_rate() as f64,
+                ms(progress.timeline.spread()),
+                ms(recorder.timeline().spread()),
+            ),
+        );
+    }
+
+    /// Ends a running calibration (if any) and restores every delay.
+    fn fail_calibration(&mut self, reason: String) {
+        let Some(run) = self.calibration.take() else {
+            return;
+        };
+        drop(run.microphone);
+        drop(self.shared.fanout.disarm());
+        self.conclude_calibration(&run.old_delays, Err(reason));
+    }
+
+    /// Applies the result (through the same path as `Engine::set_delay_ms`), or restores
+    /// `old_delays` on failure, and publishes the outcome.
+    fn conclude_calibration(
+        &mut self,
+        old_delays: &[u32],
+        outcome: Result<CalibrationResult, String>,
+    ) {
+        let speakers = self.shared.fanout.speakers();
+        let (delays, state) = match outcome {
+            Ok(result) => {
+                let delays: Vec<u32> = result.speakers.iter().map(|s| s.new_delay_ms).collect();
+                let text = if result.applied {
+                    "Calibration finished; new delays applied"
+                } else {
+                    "Calibration finished; fewer than two speakers heard, delays kept"
+                };
+                self.shared.log(LogLevel::Info, text.into());
+                (delays, CalibrationState::Done(result))
+            }
+            Err(reason) => {
+                let restored = if old_delays.is_empty() {
+                    ""
+                } else {
+                    "; delays restored"
+                };
+                self.shared.log(
+                    LogLevel::Error,
+                    format!("Calibration failed: {reason}{restored}"),
+                );
+                (old_delays.to_vec(), CalibrationState::Failed { reason })
+            }
+        };
+        for (speaker, &delay) in speakers.iter().zip(&delays) {
+            speaker.set_delay_ms(delay);
+        }
+        self.calibration_status.state = state;
+    }
+}
+
+/// Recording sample (at the microphone rate) where plan frame 0 lies, from the callback
+/// times of the capture side and of the microphone. Both estimates are early-biased the
+/// same way (each is the least delayed callback), and an error common to both only moves
+/// every latency together.
+fn plan_start(progress: &PlanProgress, recorder: &Recorder) -> Option<f64> {
+    let plan = progress.timeline.start()?;
+    let recording = recorder.timeline().start()?;
+    let seconds = if plan >= recording {
+        (plan - recording).as_secs_f64()
+    } else {
+        -(recording - plan).as_secs_f64()
+    };
+    Some(seconds * recorder.sample_rate() as f64)
+}
+
+/// Turns the recording into per-speaker results and new delays (all delays were 0).
+fn analyse(
+    armed: &ArmedPlan,
+    recorder: &Recorder,
+    playing: &[bool],
+    old_delays: &[u32],
+) -> Result<CalibrationResult, String> {
+    let progress = armed.progress();
+    for (what, spread) in [
+        ("source", progress.timeline.spread()),
+        ("microphone", recorder.timeline().spread()),
+    ] {
+        if spread > MAX_TIMELINE_SPREAD {
+            return Err(format!(
+                "the {what}'s timing was irregular by {} ms during the measurement \
+                 (audio may have been skipped); try again",
+                spread.as_millis()
+            ));
+        }
+    }
+    let plan_start =
+        plan_start(&progress, recorder).ok_or("internal error: no timing for the recording")?;
+    let rate = recorder.sample_rate() as f64;
+    let recording = recorder.take();
+    let plan_seconds = progress.total as f64 / armed.source_rate() as f64;
+    if (recording.len() as f64) < plan_start + plan_seconds * rate {
+        return Err("the recording ran out of room; try again".into());
+    }
+    let measurement = armed.plan().measure(&recording, rate, plan_start);
+    let latencies: Vec<Option<f64>> = measurement.speakers.iter().map(|s| s.latency_ms).collect();
+    let updates = new_delays(&latencies, &vec![0.0; latencies.len()]);
+    let speakers = measurement
+        .speakers
+        .iter()
+        .zip(&updates)
+        .zip(playing.iter().zip(old_delays))
+        .map(|((measured, update), (&was_playing, &old_delay_ms))| {
+            let heard = match (measured.latency_ms, measured.detection) {
+                (Some(latency_ms), _) => Heard::Yes { latency_ms },
+                (None, _) if !was_playing => Heard::No {
+                    reason: "it was not playing".into(),
+                },
+                (None, Detection::NotHeard(why)) => Heard::No {
+                    reason: not_heard_text(why),
+                },
+                (None, Detection::Heard(_)) => Heard::No {
+                    reason: "no latency was measured".into(),
+                },
+            };
+            // Rounded, not truncated: delays are whole milliseconds.
+            let new_delay_ms = if update.measured {
+                update.delay_ms.round() as u32
+            } else {
+                old_delay_ms
+            };
+            SpeakerCalibration {
+                heard,
+                old_delay_ms,
+                new_delay_ms,
+            }
+        })
+        .collect();
+    Ok(CalibrationResult {
+        speakers,
+        applied: updates.iter().any(|u| u.measured),
+    })
+}
+
+fn not_heard_text(why: NotHeard) -> String {
+    match why {
+        NotHeard::OutOfRange => "the recording does not cover its test sound".into(),
+        NotHeard::Silent => "the microphone recorded only silence".into(),
+        NotHeard::NoClearPeak { .. } => {
+            "its test sound was not heard (too quiet, muted or switched off)".into()
+        }
+        NotHeard::Unlike { .. } => "something was heard, but not its test sound".into(),
+        NotHeard::AtEdge => {
+            "its test sound came too late (over 1.5 s) or the timing was unclear".into()
+        }
     }
 }
 
@@ -1056,7 +1581,10 @@ fn playing_text(role: Role, rate: Option<u32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::level::GainRamp;
+    use crate::sync::Frame;
     use std::collections::HashMap;
+
     use std::time::Instant;
 
     const RATE: u32 = 48_000;
@@ -1079,6 +1607,8 @@ mod tests {
         open: Vec<(u64, String, &'static str)>,
         sinks: HashMap<String, ErrorSink>,
         next_id: u64,
+        /// The recorder of the microphone stream opened last.
+        microphone: Option<Arc<Recorder>>,
     }
 
     type SharedWorld = Arc<Mutex<World>>;
@@ -1199,6 +1729,17 @@ mod tests {
             errors: ErrorSink,
         ) -> Result<FakeStream, OpenError> {
             self.open(&found.device, "keep-alive", errors)
+        }
+
+        fn open_microphone(
+            &mut self,
+            found: &Found<String>,
+            recorder: Arc<Recorder>,
+            errors: ErrorSink,
+        ) -> Result<FakeStream, OpenError> {
+            let stream = self.open(&found.device, "microphone", errors)?;
+            self.0.lock().unwrap().microphone = Some(recorder);
+            Ok(stream)
         }
     }
 
@@ -1747,6 +2288,447 @@ mod tests {
         assert!(is_reconnecting(&h.speaker_state(0)));
         h.core.take().unwrap().shutdown();
         assert!(world.lock().unwrap().open.is_empty());
+    }
+
+    // ----- calibration, with simulated audio in simulated time -----
+
+    const MIC: &str = "Microphone (USB Audio)";
+    const BOSE: &str = "Bose SoundLink";
+    const BLOCK: usize = 480;
+    const BLOCK_TIME: Duration = Duration::from_millis(10);
+    const MUSIC: Frame = [0.1, 0.1];
+    /// Delays in effect before calibrating, so restoring them can be checked.
+    const OLD_DELAYS: [u32; 3] = [250, 40, 700];
+
+    /// How one speaker's sound reaches the microphone.
+    #[derive(Clone, Copy)]
+    struct Path {
+        latency_ms: u32,
+        gain: f32,
+    }
+
+    fn path(latency_ms: u32, gain: f32) -> Path {
+        Path { latency_ms, gain }
+    }
+
+    /// Plays the engine's speakers in simulated time and records what they actually
+    /// played through a simulated room into the calibration microphone.
+    struct Room {
+        paths: Vec<Path>,
+        ramps: Vec<GainRamp>,
+        /// What each speaker played (mono), one sample per output frame since the start.
+        played: Vec<Vec<f32>>,
+        /// The microphone delivers nothing (a dead device).
+        microphone_dead: bool,
+        /// The source delivers nothing (capture stalled).
+        source_stalled: bool,
+        noise: u32,
+    }
+
+    impl Room {
+        fn new(paths: &[Path]) -> Self {
+            Self {
+                paths: paths.to_vec(),
+                ramps: paths.iter().map(|_| GainRamp::new(RATE, 1.0)).collect(),
+                played: vec![Vec::new(); paths.len()],
+                microphone_dead: false,
+                source_stalled: false,
+                noise: 1,
+            }
+        }
+
+        /// Quiet room noise, so the microphone never records digital silence.
+        fn noise(&mut self) -> f32 {
+            self.noise = self
+                .noise
+                .wrapping_mul(1_664_525)
+                .wrapping_add(1_013_904_223);
+            (self.noise >> 8) as f32 / (1u32 << 24) as f32 * 2e-3 - 1e-3
+        }
+
+        /// The microphone's samples for output frames `start..start + BLOCK`: every
+        /// speaker's output delayed and attenuated by its path, summed, plus noise.
+        fn microphone_block(&mut self, start: usize) -> Vec<f32> {
+            (start..start + BLOCK)
+                .map(|frame| {
+                    let heard: f32 = self
+                        .paths
+                        .iter()
+                        .zip(&self.played)
+                        .map(|(path, played)| {
+                            let lag = (path.latency_ms * RATE / 1000) as usize;
+                            frame
+                                .checked_sub(lag)
+                                .and_then(|f| played.get(f))
+                                .map_or(0.0, |s| s * path.gain)
+                        })
+                        .sum();
+                    heard + self.noise()
+                })
+                .collect()
+        }
+    }
+
+    fn calibration_world(speakers: &[&str]) -> SharedWorld {
+        let mut outputs = vec![(SOURCE, RATE)];
+        outputs.extend(speakers.iter().map(|name| (*name, RATE)));
+        let world = world_with(&outputs);
+        world.lock().unwrap().inputs.insert(MIC.into(), RATE);
+        world
+    }
+
+    impl Harness {
+        /// Starts the engine on `world` with the old delays set, and plays one second.
+        fn playing(world: SharedWorld, speakers: &[&str], room: &mut Room) -> Self {
+            let mut h = Harness::start(world, config(Some(SOURCE), speakers));
+            for (speaker, delay) in h.shared.fanout.speakers().iter().zip(OLD_DELAYS) {
+                speaker.set_delay_ms(delay);
+            }
+            h.play(room, 100);
+            h
+        }
+
+        /// One 10 ms block per iteration, all at the same simulated time: the microphone
+        /// delivers the block that just ended, capture pushes, every speaker renders the
+        /// next block, then the engine steps.
+        fn play(&mut self, room: &mut Room, blocks: usize) {
+            for _ in 0..blocks {
+                let now = self.now;
+                let recorded = room.played[0].len();
+                let microphone = self.world.lock().unwrap().microphone.clone();
+                if let Some(recorder) = microphone
+                    && recorded >= BLOCK
+                    && !room.microphone_dead
+                {
+                    recorder.record(&room.microphone_block(recorded - BLOCK), now);
+                }
+                if !room.source_stalled {
+                    self.shared.fanout.push(&[MUSIC; BLOCK], now);
+                }
+                let mut data = vec![0.0f32; BLOCK * 2];
+                for (index, speaker) in self.shared.fanout.speakers().iter().enumerate() {
+                    speaker.render(&mut room.ramps[index], &mut data, 2, now);
+                    room.played[index].extend(data.chunks(2).map(|f| (f[0] + f[1]) / 2.0));
+                }
+                self.settle();
+                self.now += BLOCK_TIME;
+            }
+        }
+
+        fn start_calibration(&mut self, level: f32) {
+            let now = self.now;
+            let message = Message::StartCalibration {
+                microphone: MIC.into(),
+                level,
+            };
+            self.core().handle(message, now);
+        }
+
+        fn calibrate(&mut self, room: &mut Room) -> CalibrationStatus {
+            self.start_calibration(1.0);
+            self.calibrate_to_end(room)
+        }
+
+        /// Plays until the calibration is no longer running (at most 20 s).
+        fn calibrate_to_end(&mut self, room: &mut Room) -> CalibrationStatus {
+            for _ in 0..2_000 {
+                let status = self.status().calibration;
+                if !matches!(status.state, CalibrationState::Running { .. }) {
+                    return status;
+                }
+                self.play(room, 1);
+            }
+            panic!("calibration still running: {:?}", self.status().calibration);
+        }
+
+        fn delays(&self) -> Vec<u32> {
+            self.status().speakers.iter().map(|s| s.delay_ms).collect()
+        }
+
+        fn microphone_open(&self) -> bool {
+            self.world.lock().unwrap().is_open(MIC, "microphone")
+        }
+    }
+
+    fn done(status: &CalibrationStatus) -> &CalibrationResult {
+        match &status.state {
+            CalibrationState::Done(result) => result,
+            other => panic!("not done: {other:?}"),
+        }
+    }
+
+    fn failure(status: &CalibrationStatus) -> &str {
+        match &status.state {
+            CalibrationState::Failed { reason } => reason,
+            other => panic!("not failed: {other:?}"),
+        }
+    }
+
+    fn assert_delays_near(actual: &[u32], expected: &[u32]) {
+        let near = actual
+            .iter()
+            .zip(expected)
+            .all(|(a, e)| a.abs_diff(*e) <= 1);
+        assert!(
+            near && actual.len() == expected.len(),
+            "{actual:?} vs {expected:?}"
+        );
+    }
+
+    #[test]
+    fn two_speakers_are_aligned() {
+        let speakers = [JBL, SONY];
+        let mut room = Room::new(&[path(30, 0.5), path(150, 0.3)]);
+        let mut h = Harness::playing(calibration_world(&speakers), &speakers, &mut room);
+        let status = h.calibrate(&mut room);
+        let result = done(&status);
+        assert_eq!(status.run, 1);
+        assert!(result.applied);
+        let new: Vec<u32> = result.speakers.iter().map(|s| s.new_delay_ms).collect();
+        assert_delays_near(&new, &[120, 0]);
+        assert_eq!(h.delays(), new);
+        let old: Vec<u32> = result.speakers.iter().map(|s| s.old_delay_ms).collect();
+        assert_eq!(old, OLD_DELAYS[..2]);
+        assert!(!h.microphone_open());
+        assert!(h.shared.fanout.plan_progress().is_none());
+    }
+
+    #[test]
+    fn three_speakers_are_aligned() {
+        let speakers = [JBL, SONY, BOSE];
+        let mut room = Room::new(&[path(20, 0.5), path(260, 0.3), path(95, 0.2)]);
+        let mut h = Harness::playing(calibration_world(&speakers), &speakers, &mut room);
+        let status = h.calibrate(&mut room);
+        assert!(done(&status).applied);
+        assert_delays_near(&h.delays(), &[240, 0, 165]);
+    }
+
+    #[test]
+    fn latencies_are_reported_up_to_a_common_offset() {
+        let speakers = [JBL, SONY];
+        let mut room = Room::new(&[path(30, 0.5), path(150, 0.3)]);
+        let mut h = Harness::playing(calibration_world(&speakers), &speakers, &mut room);
+        let status = h.calibrate(&mut room);
+        let latency = |index: usize| match done(&status).speakers[index].heard {
+            Heard::Yes { latency_ms } => latency_ms,
+            ref other => panic!("{other:?}"),
+        };
+        assert!((latency(1) - latency(0) - 120.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn silent_speaker_keeps_its_delay_while_the_others_are_set() {
+        let speakers = [JBL, SONY, BOSE];
+        let mut room = Room::new(&[path(20, 0.5), path(260, 0.0), path(95, 0.2)]);
+        let mut h = Harness::playing(calibration_world(&speakers), &speakers, &mut room);
+        let status = h.calibrate(&mut room);
+        let result = done(&status);
+        assert!(result.applied);
+        assert!(matches!(result.speakers[1].heard, Heard::No { .. }));
+        assert_delays_near(&h.delays(), &[75, OLD_DELAYS[1], 0]);
+    }
+
+    #[test]
+    fn one_heard_speaker_restores_every_delay_but_reports_its_latency() {
+        let speakers = [JBL, SONY];
+        let mut room = Room::new(&[path(30, 0.5), path(150, 0.0)]);
+        let mut h = Harness::playing(calibration_world(&speakers), &speakers, &mut room);
+        let status = h.calibrate(&mut room);
+        let result = done(&status);
+        assert!(!result.applied);
+        assert!(matches!(result.speakers[0].heard, Heard::Yes { .. }));
+        assert!(matches!(result.speakers[1].heard, Heard::No { .. }));
+        assert_eq!(h.delays(), OLD_DELAYS[..2]);
+    }
+
+    #[test]
+    fn muted_speaker_is_not_heard() {
+        let speakers = [JBL, SONY, BOSE];
+        let mut room = Room::new(&[path(20, 0.5), path(260, 0.3), path(95, 0.2)]);
+        let mut h = Harness::playing(calibration_world(&speakers), &speakers, &mut room);
+        h.shared.fanout.speakers()[1].set_volume(0.0);
+        let status = h.calibrate(&mut room);
+        let result = done(&status);
+        assert!(matches!(result.speakers[1].heard, Heard::No { .. }));
+        assert_delays_near(&h.delays(), &[75, OLD_DELAYS[1], 0]);
+    }
+
+    #[test]
+    fn missing_microphone_fails_and_keeps_the_delays() {
+        let speakers = [JBL, SONY];
+        let world = calibration_world(&speakers);
+        world.lock().unwrap().inputs.clear();
+        let mut room = Room::new(&[path(30, 0.5), path(150, 0.3)]);
+        let mut h = Harness::playing(world, &speakers, &mut room);
+        let status = h.calibrate(&mut room);
+        assert!(failure(&status).contains("not connected"), "{status:?}");
+        assert_eq!(h.delays(), OLD_DELAYS[..2]);
+    }
+
+    #[test]
+    fn silent_microphone_fails_and_closes_it() {
+        let speakers = [JBL, SONY];
+        let mut room = Room::new(&[path(30, 0.5), path(150, 0.3)]);
+        let mut h = Harness::playing(calibration_world(&speakers), &speakers, &mut room);
+        room.microphone_dead = true;
+        let status = h.calibrate(&mut room);
+        assert!(failure(&status).contains("no audio"), "{status:?}");
+        assert_eq!(h.delays(), OLD_DELAYS[..2]);
+        assert!(!h.microphone_open());
+    }
+
+    #[test]
+    fn slow_microphone_open_does_not_count_against_its_start_timeout() {
+        let speakers = [JBL, SONY];
+        let mut room = Room::new(&[path(30, 0.5), path(150, 0.3)]);
+        let mut h = Harness::playing(calibration_world(&speakers), &speakers, &mut room);
+        room.microphone_dead = true;
+        h.start_calibration(1.0);
+        // The first step after the (slow) open comes 5 s later.
+        h.advance(Duration::from_secs(5));
+        h.advance(Duration::from_millis(2_900));
+        assert!(matches!(
+            h.status().calibration.state,
+            CalibrationState::Running { .. }
+        ));
+        h.advance(Duration::from_millis(200));
+        assert!(failure(&h.status().calibration).contains("no audio"));
+    }
+
+    #[test]
+    fn microphone_dropout_mid_run_fails() {
+        let speakers = [JBL, SONY];
+        let mut room = Room::new(&[path(30, 0.5), path(150, 0.3)]);
+        let mut h = Harness::playing(calibration_world(&speakers), &speakers, &mut room);
+        h.start_calibration(1.0);
+        h.play(&mut room, 300);
+        h.report(&format!("microphone:{MIC}"), ErrorKind::Xrun);
+        let status = h.calibrate_to_end(&mut room);
+        assert!(failure(&status).contains("dropped audio"), "{status:?}");
+        assert_eq!(h.delays(), OLD_DELAYS[..2]);
+    }
+
+    #[test]
+    fn source_stall_mid_run_times_out_and_restores_the_delays() {
+        let speakers = [JBL, SONY];
+        let mut room = Room::new(&[path(30, 0.5), path(150, 0.3)]);
+        let mut h = Harness::playing(calibration_world(&speakers), &speakers, &mut room);
+        h.start_calibration(1.0);
+        h.play(&mut room, 300);
+        room.source_stalled = true;
+        let status = h.calibrate_to_end(&mut room);
+        assert!(failure(&status).contains("source stopped"), "{status:?}");
+        assert_eq!(h.delays(), OLD_DELAYS[..2]);
+        assert!(!h.microphone_open());
+    }
+
+    #[test]
+    fn engine_stop_mid_run_restores_the_delays() {
+        let speakers = [JBL, SONY];
+        let mut room = Room::new(&[path(30, 0.5), path(150, 0.3)]);
+        let mut h = Harness::playing(calibration_world(&speakers), &speakers, &mut room);
+        h.start_calibration(1.0);
+        h.play(&mut room, 300);
+        assert_eq!(h.delays(), [0, 0]);
+        h.core.take().unwrap().shutdown();
+        assert_eq!(h.delays(), OLD_DELAYS[..2]);
+        assert!(h.world.lock().unwrap().open.is_empty());
+    }
+
+    #[test]
+    fn microphone_lost_mid_run_restores_the_delays() {
+        let speakers = [JBL, SONY];
+        let mut room = Room::new(&[path(30, 0.5), path(150, 0.3)]);
+        let mut h = Harness::playing(calibration_world(&speakers), &speakers, &mut room);
+        h.start_calibration(1.0);
+        h.play(&mut room, 300);
+        assert_eq!(h.delays(), [0, 0]);
+        h.report(&format!("microphone:{MIC}"), ErrorKind::DeviceNotAvailable);
+        let status = h.status().calibration;
+        assert!(failure(&status).contains("microphone"), "{status:?}");
+        assert_eq!(h.delays(), OLD_DELAYS[..2]);
+        assert!(!h.microphone_open());
+    }
+
+    #[test]
+    fn cancel_mid_run_restores_the_delays_and_the_music() {
+        let speakers = [JBL, SONY];
+        let mut room = Room::new(&[path(30, 0.5), path(150, 0.3)]);
+        let mut h = Harness::playing(calibration_world(&speakers), &speakers, &mut room);
+        h.start_calibration(1.0);
+        h.play(&mut room, 300);
+        let now = h.now;
+        h.core().handle(Message::CancelCalibration, now);
+        assert_eq!(failure(&h.status().calibration), "cancelled");
+        assert_eq!(h.delays(), OLD_DELAYS[..2]);
+        assert!(!h.microphone_open());
+        assert!(h.shared.fanout.plan_progress().is_none());
+        h.play(&mut room, 100);
+        let last = &room.played[0][room.played[0].len() - BLOCK..];
+        assert!(last.iter().all(|s| (s - MUSIC[0]).abs() < 1e-4));
+    }
+
+    #[test]
+    fn source_lost_mid_run_restores_the_delays() {
+        let speakers = [JBL, SONY];
+        let mut room = Room::new(&[path(30, 0.5), path(150, 0.3)]);
+        let mut h = Harness::playing(calibration_world(&speakers), &speakers, &mut room);
+        h.start_calibration(1.0);
+        h.play(&mut room, 300);
+        h.report(&format!("capture:{SOURCE}"), ErrorKind::DeviceNotAvailable);
+        let status = h.status().calibration;
+        assert!(failure(&status).contains("source"), "{status:?}");
+        assert_eq!(h.delays(), OLD_DELAYS[..2]);
+    }
+
+    #[test]
+    fn calibration_needs_a_recording_source() {
+        let speakers = [JBL, SONY];
+        let world = calibration_world(&speakers);
+        world.lock().unwrap().outputs.remove(SOURCE);
+        let mut room = Room::new(&[path(30, 0.5), path(150, 0.3)]);
+        let mut h = Harness::playing(world, &speakers, &mut room);
+        let status = h.calibrate(&mut room);
+        assert_eq!(failure(&status), "the source is not recording");
+        assert!(!h.microphone_open());
+    }
+
+    #[test]
+    fn calibration_needs_a_playing_speaker() {
+        let speakers = [JBL];
+        let world = calibration_world(&[]);
+        let mut room = Room::new(&[path(30, 0.5)]);
+        let mut h = Harness::playing(world, &speakers, &mut room);
+        let status = h.calibrate(&mut room);
+        assert_eq!(failure(&status), "no speaker is playing");
+    }
+
+    #[test]
+    fn music_resumes_after_the_test_sounds() {
+        let speakers = [JBL, SONY];
+        let mut room = Room::new(&[path(30, 0.5), path(150, 0.3)]);
+        let mut h = Harness::playing(calibration_world(&speakers), &speakers, &mut room);
+        done(&h.calibrate(&mut room));
+        h.play(&mut room, 100);
+        for played in &room.played {
+            let last = &played[played.len() - BLOCK..];
+            assert!(last.iter().all(|s| (s - MUSIC[0]).abs() < 1e-4));
+        }
+    }
+
+    #[test]
+    fn second_start_while_running_is_ignored() {
+        let speakers = [JBL, SONY];
+        let mut room = Room::new(&[path(30, 0.5), path(150, 0.3)]);
+        let mut h = Harness::playing(calibration_world(&speakers), &speakers, &mut room);
+        h.start_calibration(1.0);
+        h.play(&mut room, 10);
+        h.start_calibration(1.0);
+        assert_eq!(h.status().calibration.run, 1);
+        assert!(h.log_texts().iter().any(|t| t.contains("already running")));
+        let status = h.calibrate_to_end(&mut room);
+        assert!(done(&status).applied);
+        assert_eq!(status.run, 1);
     }
 
     // ----- the handle, on a real engine thread with fake devices -----
