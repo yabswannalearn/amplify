@@ -1,6 +1,7 @@
 //! Device lookup and cpal streams: one capture stream feeding one playback stream per speaker.
 
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{
@@ -105,11 +106,12 @@ where
         .build_input_stream::<T, _, _>(
             config,
             move |data: &[T], _| {
+                let now = Instant::now();
                 frames.clear();
                 frames.extend(data.chunks(channels).map(to_stereo));
                 for speaker in &speakers {
                     if let Ok(mut buffer) = speaker.lock() {
-                        buffer.push(&frames);
+                        buffer.push(&frames, now);
                     }
                 }
             },
@@ -136,7 +138,7 @@ where
                 let Ok(mut buffer) = buffer.lock() else {
                     return;
                 };
-                buffer.start_block();
+                buffer.start_block(Instant::now());
                 for out in data.chunks_mut(channels) {
                     let [left, right] = buffer.next_frame();
                     if channels == 1 {

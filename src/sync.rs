@@ -2,6 +2,7 @@
 //! corrects clock drift so every speaker stays in sync with the source.
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
 pub type Frame = [f32; 2];
 pub const SILENCE: Frame = [0.0, 0.0];
@@ -54,8 +55,9 @@ impl SpeakerBuffer {
         self.target_fill = self.ms_to_frames(BASE_LATENCY_MS + delay_ms as f64);
     }
 
-    /// Called by the capture side with new source audio.
-    pub fn push(&mut self, frames: &[Frame]) {
+    /// Called by the capture side with new source audio. `now` is when the capture
+    /// callback ran; the current drift control does not use it yet.
+    pub fn push(&mut self, frames: &[Frame], _now: Instant) {
         self.queue.extend(frames);
         let max = (self.source_rate * MAX_BUFFER_SECONDS) as usize;
         if self.queue.len() > max {
@@ -69,8 +71,26 @@ impl SpeakerBuffer {
         self.queue.len()
     }
 
+    /// Drops all buffered audio and rebuffers, for example after a speaker reconnects.
+    #[allow(dead_code)] // called by the engine's reconnect handling, which lands next
+    pub fn reset(&mut self) {
+        self.queue.clear();
+        self.primed = false;
+        self.pos = 0.0;
+        self.smoothed_error = 0.0;
+        self.ratio = self.base_ratio;
+    }
+
+    /// Audio currently buffered for this speaker, in milliseconds.
+    #[allow(dead_code)] // shown in the engine status, which lands next
+    pub fn buffered_ms(&self) -> f32 {
+        (self.queue.len() as f64 / self.source_rate * 1000.0) as f32
+    }
+
     /// Called once at the start of every output callback to adjust playback speed.
-    pub fn start_block(&mut self) {
+    /// `now` is when the playback callback ran; the current drift control does not
+    /// use it yet.
+    pub fn start_block(&mut self, _now: Instant) {
         if !self.primed {
             return;
         }
@@ -139,9 +159,9 @@ mod tests {
     #[test]
     fn silent_until_base_latency_plus_delay_is_buffered() {
         let mut buf = SpeakerBuffer::new(RATE, RATE, 100);
-        buf.push(&frames(ms(150.0) - 10, 0.5));
+        buf.push(&frames(ms(150.0) - 10, 0.5), Instant::now());
         assert_eq!(buf.next_frame(), SILENCE);
-        buf.push(&frames(10, 0.5));
+        buf.push(&frames(10, 0.5), Instant::now());
         assert_eq!(buf.next_frame(), [0.5, 0.5]);
     }
 
@@ -149,7 +169,7 @@ mod tests {
     fn same_rate_passes_audio_through_unchanged() {
         let mut buf = SpeakerBuffer::new(RATE, RATE, 0);
         let input: Vec<Frame> = (0..ms(100.0)).map(|i| [i as f32, -(i as f32)]).collect();
-        buf.push(&input);
+        buf.push(&input, Instant::now());
         let output: Vec<Frame> = (0..100).map(|_| buf.next_frame()).collect();
         assert_eq!(output, input[..100]);
     }
@@ -157,7 +177,7 @@ mod tests {
     #[test]
     fn converts_sample_rate() {
         let mut buf = SpeakerBuffer::new(44_100, RATE, 0);
-        buf.push(&frames(44_100, 0.5));
+        buf.push(&frames(44_100, 0.5), Instant::now());
         let mut played = 0;
         while buf.next_frame() != SILENCE {
             played += 1;
@@ -174,10 +194,10 @@ mod tests {
         let mut error = 0;
         // Speaker clock runs 0.1% fast: it pulls 1001 frames per 1000 captured.
         for step in 0..3_000 {
-            buf.push(&frames(1_000, 0.5));
+            buf.push(&frames(1_000, 0.5), Instant::now());
             // Measure where the controller does: after new audio arrives.
             error = buf.buffered_frames() as i64 - target;
-            buf.start_block();
+            buf.start_block(Instant::now());
             for _ in 0..1_001 {
                 if buf.next_frame() == SILENCE && step > 10 {
                     dropouts += 1;
@@ -191,23 +211,42 @@ mod tests {
     #[test]
     fn increasing_delay_rebuffers_then_plays() {
         let mut buf = SpeakerBuffer::new(RATE, RATE, 0);
-        buf.push(&frames(ms(60.0), 0.5));
+        buf.push(&frames(ms(60.0), 0.5), Instant::now());
         assert_eq!(buf.next_frame(), [0.5, 0.5]);
         buf.set_delay_ms(300);
-        buf.start_block();
+        buf.start_block(Instant::now());
         assert_eq!(buf.next_frame(), SILENCE);
-        buf.push(&frames(ms(300.0), 0.5));
+        buf.push(&frames(ms(300.0), 0.5), Instant::now());
         assert_eq!(buf.next_frame(), [0.5, 0.5]);
     }
 
     #[test]
     fn reducing_delay_skips_ahead_to_new_target() {
         let mut buf = SpeakerBuffer::new(RATE, RATE, 500);
-        buf.push(&frames(ms(550.0), 0.5));
+        buf.push(&frames(ms(550.0), 0.5), Instant::now());
         buf.next_frame();
         buf.set_delay_ms(0);
-        buf.start_block();
+        buf.start_block(Instant::now());
         let error = buf.buffered_frames() as i64 - ms(50.0) as i64;
         assert!(error.abs() < 10, "fill error {error} frames");
+    }
+
+    #[test]
+    fn reset_drops_buffered_audio_then_rebuffers() {
+        let mut buf = SpeakerBuffer::new(RATE, RATE, 0);
+        buf.push(&frames(ms(60.0), 0.5), Instant::now());
+        assert_eq!(buf.next_frame(), [0.5, 0.5]);
+        buf.reset();
+        assert_eq!(buf.buffered_ms(), 0.0);
+        assert_eq!(buf.next_frame(), SILENCE);
+        buf.push(&frames(ms(60.0), 0.5), Instant::now());
+        assert_eq!(buf.next_frame(), [0.5, 0.5]);
+    }
+
+    #[test]
+    fn reports_buffered_audio_in_milliseconds() {
+        let mut buf = SpeakerBuffer::new(RATE, RATE, 0);
+        buf.push(&frames(ms(40.0), 0.5), Instant::now());
+        assert!((buf.buffered_ms() - 40.0).abs() < 0.1);
     }
 }
