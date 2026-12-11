@@ -2,8 +2,10 @@ mod audio;
 #[allow(dead_code)] // shared with examples/latency_probe.rs, which uses items the app does not
 mod calibrate;
 
+mod controller;
 mod engine;
 mod fanout;
+mod gui;
 mod level;
 mod microphone;
 mod profiles;
@@ -17,6 +19,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 use audio::DeviceList;
+use controller::Controller;
 use engine::{
     CalibrationResult, CalibrationState, DeviceState, Engine, EngineConfig, Heard, LogLevel,
     SpeakerConfig, SpeakerStatus, Status,
@@ -35,6 +38,8 @@ const USAGE: &str = "\
 amplify - play your computer's audio on several speakers at once
 
 USAGE:
+  amplify
+      Open the window.
   amplify list
       Show audio devices.
   amplify play --to <speaker> --to <speaker> [--source <device>] [--mic <device>] [--no-keepalive]
@@ -124,6 +129,10 @@ fn main() {
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
+        None => gui::run(Controller::new(
+            profiles::default_path(),
+            audio::list_devices,
+        )),
         Some("list") => {
             print_devices(&audio::list_devices()?);
             Ok(())
