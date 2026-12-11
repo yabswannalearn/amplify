@@ -203,7 +203,7 @@ fn print_devices(devices: &DeviceList) {
         };
         println!("  {name}{marker}");
     }
-    println!("\nInputs (use with --source):");
+    println!("\nInputs (use with --mic or --source):");
     for name in &devices.inputs {
         println!("  {name}");
     }
@@ -220,9 +220,13 @@ fn resolve_names(devices: &DeviceList, args: &PlayArgs) -> Result<(String, Vec<S
     for query in &args.speakers {
         let name = audio::match_device_name(&devices.outputs, query)?;
         if name == source {
+            let other_source = match args.source {
+                Some(_) => "choose a different --source",
+                None => "set a different Windows default output",
+            };
             return Err(format!(
                 "\"{name}\" is the audio source, so it already plays the sound. \
-                 Remove it from --to, or set a different Windows default output."
+                 Remove it from --to, or {other_source}."
             ));
         }
         if speakers.contains(&name) {
@@ -869,6 +873,15 @@ mod tests {
         let error =
             resolve_names(&devices(), &play_args(Some("Speakers"), &["Speakers"])).unwrap_err();
         assert!(error.contains("is the audio source"), "{error}");
+        assert!(error.contains("a different --source"), "{error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn refusing_the_default_output_as_a_speaker_names_the_windows_setting() {
+        let error = resolve_names(&devices(), &play_args(None, &["Speakers"])).unwrap_err();
+        assert!(error.contains("is the audio source"), "{error}");
+        assert!(error.contains("Windows default output"), "{error}");
     }
 
     #[test]
