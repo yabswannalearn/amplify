@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use cpal::ErrorKind;
 
 use crate::audio::CpalBackend;
-use crate::calibrate::{Detection, NotHeard, SlotPlan, TEST_SOUND_PEAK, new_delays};
+use crate::calibrate::{Detection, Measurement, NotHeard, SlotPlan, TEST_SOUND_PEAK, new_delays};
 use crate::fanout::{ArmedPlan, FanOut, PlanProgress};
 use crate::microphone::Recorder;
 use crate::speaker::SpeakerShared;
@@ -1396,7 +1396,12 @@ impl<B: Backend> Core<B> {
         } else if xruns.1 != xruns_at_arm.1 {
             Err("the source dropped audio; try again".into())
         } else {
-            analyse(&armed, &recorder, &playing, &old_delays)
+            measure(&armed, &recorder).map(|measurement| {
+                if let Some(text) = clock_text(&measurement) {
+                    self.shared.log(LogLevel::Info, text);
+                }
+                calibration_result(&measurement, &playing, &old_delays)
+            })
         };
         self.conclude_calibration(&old_delays, outcome);
     }
@@ -1483,13 +1488,8 @@ fn plan_start(progress: &PlanProgress, recorder: &Recorder) -> Option<f64> {
     Some(seconds * recorder.sample_rate() as f64)
 }
 
-/// Turns the recording into per-speaker results and new delays (all delays were 0).
-fn analyse(
-    armed: &ArmedPlan,
-    recorder: &Recorder,
-    playing: &[bool],
-    old_delays: &[u32],
-) -> Result<CalibrationResult, String> {
+/// Finds every speaker's test sound in the recording.
+fn measure(armed: &ArmedPlan, recorder: &Recorder) -> Result<Measurement, String> {
     let progress = armed.progress();
     for (what, spread) in [
         ("source", progress.timeline.spread()),
@@ -1511,7 +1511,30 @@ fn analyse(
     if (recording.len() as f64) < plan_start + plan_seconds * rate {
         return Err("the recording ran out of room; try again".into());
     }
-    let measurement = armed.plan().measure(&recording, rate, plan_start);
+    Ok(armed.plan().measure(&recording, rate, plan_start))
+}
+
+/// What the clock slot found, for the log. Nothing when speaker 1 was not heard twice.
+fn clock_text(measurement: &Measurement) -> Option<String> {
+    let ppm = measurement.clock_difference_ppm?;
+    Some(if measurement.clock_corrected {
+        format!(
+            "Calibration clock: the microphone runs {ppm:+.0} ppm against the source; corrected"
+        )
+    } else {
+        format!(
+            "Calibration clock: speaker 1's second test sound is {ppm:+.0} ppm off, too much \
+             for a clock difference; not corrected"
+        )
+    })
+}
+
+/// Turns the measurement into per-speaker results and new delays (all delays were 0).
+fn calibration_result(
+    measurement: &Measurement,
+    playing: &[bool],
+    old_delays: &[u32],
+) -> CalibrationResult {
     let latencies: Vec<Option<f64>> = measurement.speakers.iter().map(|s| s.latency_ms).collect();
     let updates = new_delays(&latencies, &vec![0.0; latencies.len()]);
     let speakers = measurement
@@ -1545,10 +1568,10 @@ fn analyse(
             }
         })
         .collect();
-    Ok(CalibrationResult {
+    CalibrationResult {
         speakers,
         applied: updates.iter().any(|u| u.measured),
-    })
+    }
 }
 
 fn not_heard_text(why: NotHeard) -> String {
@@ -2502,6 +2525,10 @@ mod tests {
         assert_eq!(old, OLD_DELAYS[..2]);
         assert!(!h.microphone_open());
         assert!(h.shared.fanout.plan_progress().is_none());
+        // The simulated microphone and source share one clock.
+        let log = h.log_texts();
+        let clock = log.iter().find(|t| t.starts_with("Calibration clock:"));
+        assert!(clock.is_some_and(|t| t.ends_with("; corrected")), "{log:?}");
     }
 
     #[test]

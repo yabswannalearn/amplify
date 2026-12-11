@@ -371,6 +371,10 @@ pub struct Measurement {
     pub recording_rate: f64,
     /// True when `recording_rate` comes from the clock slot rather than the caller.
     pub clock_corrected: bool,
+    /// How far the clock slot puts the recording's rate from the caller's, in parts per
+    /// million. `None` unless speaker 1 was heard both times. Applied only when
+    /// `clock_corrected`.
+    pub clock_difference_ppm: Option<f64>,
 }
 
 impl SlotPlan {
@@ -432,7 +436,11 @@ impl SlotPlan {
         let detections: Vec<Detection> = (0..self.slot_count())
             .map(|slot| self.detect_slot(slot, recording, &reference, recording_rate, plan_start))
             .collect();
-        let corrected = self.clock_corrected_rate(&detections, recording_rate);
+        let clock_rate = self.clock_slot_rate(&detections);
+        let clock_difference_ppm = clock_rate.map(|rate| (rate / recording_rate - 1.0) * 1e6);
+        let plausible =
+            clock_difference_ppm.is_some_and(|ppm| ppm.abs() <= MAX_CLOCK_CORRECTION_PPM);
+        let corrected = clock_rate.filter(|_| plausible);
         let effective_rate = corrected.unwrap_or(recording_rate);
         let speakers = (0..self.speaker_count)
             .map(|speaker| {
@@ -455,6 +463,7 @@ impl SlotPlan {
             speakers,
             recording_rate: effective_rate,
             clock_corrected: corrected.is_some(),
+            clock_difference_ppm,
         }
     }
 
@@ -484,8 +493,8 @@ impl SlotPlan {
     }
 
     /// Recording rate as seen against the source clock, from speaker 1's first and clock-slot
-    /// arrivals. `None` if either was not heard or the result is implausible.
-    fn clock_corrected_rate(&self, detections: &[Detection], recording_rate: f64) -> Option<f64> {
+    /// arrivals. `None` if either was not heard. The caller checks that it is plausible.
+    fn clock_slot_rate(&self, detections: &[Detection]) -> Option<f64> {
         let (Detection::Heard(first), Detection::Heard(last)) =
             (detections[0], detections[self.speaker_count])
         else {
@@ -493,9 +502,7 @@ impl SlotPlan {
         };
         let source_seconds = (self.slot_start(self.speaker_count) - self.slot_start(0)) as f64
             / self.source_rate as f64;
-        let rate = (last.position - first.position) / source_seconds;
-        let ppm = (rate / recording_rate - 1.0) * 1e6;
-        (ppm.abs() <= MAX_CLOCK_CORRECTION_PPM).then_some(rate)
+        Some((last.position - first.position) / source_seconds)
     }
 }
 
@@ -1058,6 +1065,10 @@ mod tests {
         let plan_start = (lead_s + 0.04) * mic_rate;
         let measurement = plan.measure(&recording, mic_rate, plan_start);
         assert!(measurement.clock_corrected);
+        let ppm = measurement
+            .clock_difference_ppm
+            .expect("speaker 1 heard twice");
+        assert!((ppm - 500.0).abs() < 20.0, "clock difference {ppm:.1} ppm");
         let results = measurement.speakers;
         let l1 = results[0].latency_ms.expect("speaker 1 heard");
         let l2 = results[1].latency_ms.expect("speaker 2 heard");
@@ -1104,6 +1115,14 @@ mod tests {
         let measurement = plan.measure(&recording, RATE, lead_s * RATE);
         assert!(!measurement.clock_corrected);
         assert_eq!(measurement.recording_rate, RATE);
+        // Still reported, so the engine can say why nothing was corrected.
+        let ppm = measurement
+            .clock_difference_ppm
+            .expect("speaker 1 heard twice");
+        assert!(
+            ppm > MAX_CLOCK_CORRECTION_PPM,
+            "clock difference {ppm:.1} ppm"
+        );
         let l1 = measurement.speakers[0].latency_ms.unwrap();
         let l2 = measurement.speakers[1].latency_ms.unwrap();
         assert!(
