@@ -339,6 +339,13 @@ impl Controller {
         source_warning(self.source(devices).as_deref(), devices)
     }
 
+    /// Says which connected output is missing from the speaker rows because it is the
+    /// source, and how to get it back.
+    pub fn source_not_listed_note(&self) -> Option<String> {
+        let devices = self.devices.as_ref()?;
+        source_not_listed_note(&self.settings, devices)
+    }
+
     pub fn messages(&self) -> &[String] {
         &self.messages
     }
@@ -809,6 +816,22 @@ fn source_warning(source: Option<&str>, devices: &DeviceList) -> Option<&'static
         "The source is not the Windows default output: amplify copies silence unless \
          something plays on the source.",
     )
+}
+
+/// The source is never a speaker row. When it is a connected output, the user may be
+/// looking for it there, so this says where it went and how to make it a speaker.
+fn source_not_listed_note(settings: &Settings, devices: &DeviceList) -> Option<String> {
+    let source = effective_source(settings, devices)?;
+    if !devices.outputs.contains(&source) {
+        return None;
+    }
+    let remedy = match settings.source {
+        Some(_) => "choose another source",
+        None => "set the Windows output to another device, for example the monitor",
+    };
+    Some(format!(
+        "\"{source}\" is the source, so it is not listed here. To use it as a speaker, {remedy}."
+    ))
 }
 
 pub fn not_connected_label(name: &str) -> String {
@@ -1297,6 +1320,32 @@ mod tests {
             .insert("Headphones (JBL Charge 5)".into(), enabled_speaker());
         let rows = rows_for(&settings, &devices());
         assert_eq!(row_names(&rows), [SPEAKERS, JBL, SONY]);
+    }
+
+    #[test]
+    fn the_note_names_the_default_output_and_points_to_windows() {
+        let note = source_not_listed_note(&settings_with_source(None), &devices()).unwrap();
+        assert!(note.contains(SPEAKERS), "{note}");
+        assert!(note.contains("Windows output"), "{note}");
+    }
+
+    #[test]
+    fn the_note_for_a_chosen_source_points_to_the_source_list() {
+        let note = source_not_listed_note(&settings_with_source(Some(JBL)), &devices()).unwrap();
+        assert!(note.contains(JBL), "{note}");
+        assert!(note.contains("choose another source"), "{note}");
+    }
+
+    #[test]
+    fn no_note_when_the_source_is_not_a_connected_output() {
+        let mut devices = devices();
+        devices.default_output = None;
+        assert_eq!(
+            source_not_listed_note(&settings_with_source(None), &devices),
+            None
+        );
+        let gone = settings_with_source(Some("Headphones (JBL Charge 5)"));
+        assert_eq!(source_not_listed_note(&gone, &devices), None);
     }
 
     #[test]

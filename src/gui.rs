@@ -143,14 +143,17 @@ impl Window {
         };
         if rows.is_empty() {
             ui.label("No other outputs to use as speakers.");
-            return;
+        } else {
+            ui.label("Speakers:");
         }
-        ui.label("Speakers:");
         ui.add_enabled_ui(!self.controller.syncing(), |ui| {
             for row in &rows {
                 self.speaker_row(ui, row);
             }
         });
+        if let Some(note) = self.controller.source_not_listed_note() {
+            ui.label(note);
+        }
     }
 
     /// The tick box and state; when ticked, also the sliders and, while playing, the meter.
