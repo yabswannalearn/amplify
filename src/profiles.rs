@@ -23,6 +23,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::level::clamp_volume;
@@ -93,9 +94,17 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), String> {
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let temporary = path.with_extension("txt.tmp");
-    fs::write(&temporary, format_settings(settings))
+    write_to_disk(&temporary, &format_settings(settings))
         .map_err(|e| format!("{}: {e}", temporary.display()))?;
     fs::rename(&temporary, path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Returns once the text is on the disk itself. Without that, a power cut soon after the
+/// rename could leave the settings file empty: the new name is stored before the text is.
+fn write_to_disk(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()
 }
 
 /// A speaker section being read: its name arrives as one of its lines.
