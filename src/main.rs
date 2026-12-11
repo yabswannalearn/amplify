@@ -378,8 +378,7 @@ fn run_line(session: &Session, line: &str, settings: &mut Settings, log_seen: &m
         }
         Command::AdjustDelay { index, delta_ms } => {
             let current = engine.status().speakers[index].delay_ms;
-            let wanted = (current as i64 + delta_ms).clamp(0, u32::MAX as i64) as u32;
-            engine.set_delay_ms(index, wanted);
+            engine.set_delay_ms(index, adjusted_delay(current, delta_ms));
             save_speaker(engine, index, settings, settings_path);
             print_delays(&engine.status());
         }
@@ -404,6 +403,14 @@ fn run_line(session: &Session, line: &str, settings: &mut Settings, log_seen: &m
         Command::LoseSource => engine.simulate_source_loss(),
     }
     false
+}
+
+/// A delay after `+ms` or `-ms`: never below 0, and any typed number is safe to add. The
+/// engine applies its own upper limit.
+fn adjusted_delay(current_ms: u32, delta_ms: i64) -> u32 {
+    i64::from(current_ms)
+        .saturating_add(delta_ms)
+        .clamp(0, i64::from(u32::MAX)) as u32
 }
 
 /// While calibrating, every delay is 0 for the measurement: changing or saving one then
@@ -736,6 +743,15 @@ mod tests {
             })
         );
         assert_eq!(parse_command(" q ", 2), Ok(Command::Quit));
+    }
+
+    #[test]
+    fn relative_delay_stays_in_range_for_any_number() {
+        assert_eq!(adjusted_delay(100, 20), 120);
+        assert_eq!(adjusted_delay(100, -20), 80);
+        assert_eq!(adjusted_delay(100, -200), 0);
+        assert_eq!(adjusted_delay(100, i64::MAX), u32::MAX);
+        assert_eq!(adjusted_delay(100, i64::MIN), 0);
     }
 
     #[test]
