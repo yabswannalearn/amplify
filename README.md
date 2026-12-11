@@ -15,53 +15,69 @@ The program is `target\release\amplify.exe`.
 ## Use (Windows)
 
 1. Pair and connect the speakers in Windows Bluetooth settings.
-2. Run `amplify list` to see device names. Use the stereo entry for each speaker,
-   not the "Hands-Free" one.
+2. Double-click `amplify.exe`. The window lists your outputs under "Speakers". Use the stereo
+   entry for each speaker, not the "Hands-Free" one.
 3. Choose a setup:
 
 **Full control (recommended):** set the Windows default output to a device you don't listen to,
-for example the monitor with its own volume turned down. Then send to both speakers:
+for example the monitor with its own volume turned down. Tick both speakers.
+
+**Simple:** keep speaker A as the Windows default output and tick only speaker B. Speaker A
+plays directly and can't be delayed. Speaker B gets amplify's own delay (about 80 ms) on top of
+its Bluetooth delay, so this only lines up if speaker A is the slower one.
+
+4. Press Start. Every ticked speaker has a delay slider and a volume slider. While it plays, it
+   also shows its state and a level meter.
+5. Line the speakers up by ear: add delay to whichever speaker sounds earlier.
+6. Or let amplify line them up. Under "Sync with microphone", choose a microphone, put it where
+   you listen, keep the room quiet and press "Sync with microphone". Each speaker plays a short
+   chirp in turn (about 8 seconds for two speakers). amplify measures how late each one
+   arrives and sets the delays. It changes nothing unless it hears at least two speakers.
+   "Test sound level" makes the chirp quieter.
+
+More about the window:
+
+- "Source" is the output amplify copies. Leave it on "Windows default output" unless your audio
+  plays on another output. The source is never in the speaker list.
+- Changing the source or the ticked speakers while playing restarts the audio for a moment.
+- New devices appear by themselves while stopped. While playing, press Refresh.
+- If a speaker drops out (switched off, out of range), amplify keeps trying to reconnect it
+  every 2 seconds while the others keep playing.
+- The source, the ticked speakers, the microphone and each speaker's delay and volume are saved
+  in `%APPDATA%\amplify\settings.txt` and reused next time.
+
+## Command line
+
+Everything also works without the window. `amplify list` shows the device names, and `play`
+starts the two setups from above:
 
 ```
 amplify play --to "JBL" --to "Sony"
-```
-
-**Simple:** keep speaker A as the Windows default output and only add speaker B:
-
-```
 amplify play --to "Sony"
 ```
 
-Speaker A plays directly and can't be delayed. Speaker B gets amplify's own delay (about 80 ms)
-on top of its Bluetooth delay, so this only lines up if speaker A is the slower one.
+A name can be any unique part of the device name. While it runs:
 
-4. While it runs, line the speakers up by ear:
-   - `1 120` sets speaker 1's delay to 120 ms
-   - `2 +10` / `2 -10` nudges speaker 2
-   - `v 1 80` sets speaker 1's volume to 80%
-   - `s` shows the state of every speaker
-   - `q` quits
+- `1 120` sets speaker 1's delay to 120 ms
+- `2 +10` / `2 -10` nudges speaker 2
+- `v 1 80` sets speaker 1's volume to 80%
+- `s` shows the state of every speaker
+- `q` quits
 
-   Start by adding delay to whichever speaker sounds earlier. Delay and volume are saved per
-   speaker in `%APPDATA%\amplify\settings.txt` and reused next time.
+To line the speakers up with a microphone, start with `--mic` and type `c` (`c -20` plays the
+chirp 20 dB quieter):
 
-   If a speaker drops out (switched off, out of range), amplify keeps trying to reconnect it
-   every 2 seconds while the others keep playing.
+```
+amplify play --to "JBL" --to "Sony" --mic "Microphone"
+```
 
-5. Or let amplify line them up with a microphone. Start with `--mic`:
-
-   ```
-   amplify play --to "JBL" --to "Sony" --mic "Microphone"
-   ```
-
-   Put the microphone where you listen, keep the room quiet and type `c`. Each speaker plays a
-   short chirp in turn (about 8 seconds for two speakers). amplify measures how late each one
-   arrives, sets the delays and saves them. `c -20` plays the chirp 20 dB quieter.
+Delays and volumes go to the same settings file as the window's.
 
 ## macOS
 
-macOS can't record system audio directly. Install a loopback device such as BlackHole, set it as
-the system output, then:
+Not tested on a Mac yet. macOS can't record system audio directly, and the window only offers
+outputs as the source, so use the command line. Install a loopback device such as BlackHole, set
+it as the system output, then:
 
 ```
 amplify play --source "BlackHole" --to "JBL" --to "Sony"
