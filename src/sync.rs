@@ -47,6 +47,10 @@ const HISTORY_BUCKETS: usize = 32;
 /// A whole bucket of callbacks this much later than the model means the
 /// timeline shifted (a short gap in the stream), not scheduling delay.
 const STEP_SECONDS: f64 = 0.005;
+/// One callback this much earlier than the model means the same: callbacks are
+/// never early. Either the timeline moved earlier, or every callback so far was
+/// late (a stream that is still starting up).
+const EARLY_SECONDS: f64 = 0.001;
 /// Clock rate estimates stay within this of nominal; real crystals are within 0.05%.
 const MAX_CLOCK_DEVIATION: f64 = 0.002;
 
@@ -426,7 +430,8 @@ struct Point {
 /// It keeps the earliest callback in each half-second bucket, fits the clock
 /// rate through those minima (least squares over the last 16 s), and lays the
 /// line under the earliest of them. So the model follows the on-time callbacks
-/// and ignores late ones, and it never depends on any single observation.
+/// and ignores late ones. When the timeline itself moves (one callback clearly
+/// earlier than the line, or a whole bucket later), the older minima are dropped.
 struct ClockModel {
     nominal_period: f64,
     /// Estimated seconds per frame.
@@ -465,7 +470,7 @@ impl ClockModel {
         self.line.is_some()
     }
 
-    /// Forgets the timeline (after a gap) but keeps the rate estimate.
+    /// Forgets the timeline (after a gap, or when it moved) but keeps the rate estimate.
     fn restart(&mut self) {
         self.line = None;
         self.history_len = 0;
@@ -490,6 +495,11 @@ impl ClockModel {
 
     fn observe(&mut self, frame: u64, time: f64) {
         let point = Point { frame, time };
+        if self.residual(point) < -EARLY_SECONDS {
+            // The older minima lie on another line. Kept, they would bend the rate
+            // fit for as long as they stay in the history. So start again from here.
+            self.restart();
+        }
         if !self.is_ready() {
             self.line = Some(point);
             self.bucket_start = frame;
@@ -581,7 +591,7 @@ pub mod sim {
     //!   time of the source position it carries, recovered from a quadrature
     //!   probe tone fed through an identical buffer in lockstep.
 
-    use super::{BASE_LATENCY_MS, Frame, MAX_DELAY_MS, SpeakerBuffer};
+    use super::{BASE_LATENCY_MS, CORRECTION_SECONDS, Frame, MAX_DELAY_MS, SpeakerBuffer};
     use std::f64::consts::TAU;
     use std::time::{Duration, Instant};
 
@@ -702,12 +712,30 @@ pub mod sim {
         }
     }
 
+    /// A stream whose callbacks all run `late_s` later than usual until `until_s`, for
+    /// example while it starts up. To a clock model that is the same as a timeline that
+    /// moves `late_s` earlier at `until_s`.
+    #[derive(Clone, Copy, Debug)]
+    pub struct WarmUp {
+        pub until_s: f64,
+        pub late_s: f64,
+    }
+
+    /// Extra lateness of a callback that would be on time at `on_time`.
+    fn warm_up_lateness(warm_up: Option<WarmUp>, on_time: f64) -> f64 {
+        match warm_up {
+            Some(warm_up) if on_time < warm_up.until_s => warm_up.late_s,
+            _ => 0.0,
+        }
+    }
+
     #[derive(Clone, Copy, Debug)]
     pub struct SourceCfg {
         pub rate: u32,
         pub ppm: f64,
         pub chunk: usize,
         pub timing: Timing,
+        pub warm_up: Option<WarmUp>,
         /// Chance per chunk of being held back one chunk period, so it arrives
         /// back to back with the next one.
         pub burst_prob: f64,
@@ -721,6 +749,7 @@ pub mod sim {
                 ppm: 0.0,
                 chunk,
                 timing: Timing::STEADY,
+                warm_up: None,
                 burst_prob: 0.0,
                 capture_delay_s: 0.0,
             }
@@ -733,6 +762,7 @@ pub mod sim {
         pub ppm: f64,
         pub block: usize,
         pub timing: Timing,
+        pub warm_up: Option<WarmUp>,
         pub delay_ms: u32,
         /// When output frame 0 plays (the phase against the capture callbacks).
         pub start_s: f64,
@@ -746,6 +776,7 @@ pub mod sim {
                 ppm: 0.0,
                 block,
                 timing: Timing::STEADY,
+                warm_up: None,
                 delay_ms: 0,
                 start_s: 0.0137,
                 lead_s: 0.0,
@@ -995,7 +1026,9 @@ pub mod sim {
                 let chunk = self.chunk_index;
                 self.chunk_index += 1;
                 let on_time = self.on_time(chunk);
-                let mut time = on_time + self.cfg.timing.lateness(rng);
+                let mut time = on_time
+                    + self.cfg.timing.lateness(rng)
+                    + warm_up_lateness(self.cfg.warm_up, on_time);
                 if rng.uniform() < self.cfg.burst_prob {
                     time += self.cfg.chunk as f64 / self.actual_rate;
                 }
@@ -1074,7 +1107,8 @@ pub mod sim {
         fn schedule(&mut self, rng: &mut Rng) {
             let on_time =
                 self.cfg.start_s + self.frames as f64 / self.actual_rate - self.cfg.lead_s;
-            self.last_time = (on_time + self.cfg.timing.lateness(rng)).max(self.last_time);
+            let late = self.cfg.timing.lateness(rng) + warm_up_lateness(self.cfg.warm_up, on_time);
+            self.last_time = (on_time + late).max(self.last_time);
             self.next_time = self.last_time;
         }
 
@@ -1428,6 +1462,39 @@ pub mod sim {
         (first, trace.summary(8.0, sc.duration_s))
     }
 
+    #[derive(Clone, Copy, Debug)]
+    pub enum Stream {
+        Capture,
+        Playback,
+    }
+
+    /// Every callback of `stream` runs 4 ms late until `until_s`, then on time. Returns
+    /// (seconds from `until_s` until the latency is back within 2 ms for good, summary
+    /// from three time constants of the speed correction after it to the end; by then a
+    /// 4 ms error is down to 0.2 ms).
+    pub fn late_callbacks(
+        factory: Factory,
+        stream: Stream,
+        until_s: f64,
+        seed: u64,
+    ) -> (f64, Summary) {
+        let mut sc = single(48_000, 48_000, 20.0, 480, 480);
+        sc.seed = seed;
+        sc.duration_s = until_s + 20.0;
+        let warm_up = Some(WarmUp {
+            until_s,
+            late_s: 0.004,
+        });
+        match stream {
+            Stream::Capture => sc.source.warm_up = warm_up,
+            Stream::Playback => sc.speakers[0].warm_up = warm_up,
+        }
+        let trace = &run(factory, &sc)[0];
+        let landing = trace.landing_time(until_s, 2.0);
+        let corrected = until_s + 3.0 * CORRECTION_SECONDS;
+        (landing, trace.summary(corrected, sc.duration_s))
+    }
+
     /// Two speakers on one capture stream: 48 kHz / 480 frames / +20 ppm and
     /// 44.1 kHz / 1024 frames / -80 ppm, the source at +10 ppm.
     pub fn two_speakers(duration_s: f64) -> Scenario {
@@ -1507,7 +1574,7 @@ pub mod sim {
 
 #[cfg(test)]
 mod tests {
-    use super::sim::{self, Action, Buffer, Stall, Timing};
+    use super::sim::{self, Action, Buffer, Stall, Stream, Timing};
     use super::*;
     use std::collections::VecDeque;
     use std::time::Duration;
@@ -1821,6 +1888,31 @@ mod tests {
         assert_steady(&trace.summary(6.0 + landing, sc.duration_s), 1.0);
     }
 
+    // ---- callbacks that get earlier ----
+
+    /// The latency must be back within 2 ms for good 3 s after the callbacks of `stream`
+    /// stop running late, and steady once the speed correction has finished.
+    fn assert_recovers(stream: Stream, until_s: f64, seed: u64) -> (f64, sim::Summary) {
+        let (landing, after) = sim::late_callbacks(NEW, stream, until_s, seed);
+        assert!(
+            landing <= 3.0,
+            "{stream:?} late until {until_s} s, seed {seed}: landed after {landing} s"
+        );
+        assert_steady(&after, 1.0);
+        (landing, after)
+    }
+
+    #[test]
+    fn latency_recovers_when_late_callbacks_settle() {
+        // While a stream starts up (1.2 s), and later (6 s). To a clock model the second
+        // is the same as a timeline that moves 4 ms earlier.
+        for stream in [Stream::Playback, Stream::Capture] {
+            for until_s in [1.2, 6.0] {
+                assert_recovers(stream, until_s, 1);
+            }
+        }
+    }
+
     // ---- two speakers on one capture stream ----
 
     #[test]
@@ -1948,6 +2040,26 @@ mod tests {
             s.p2p_ms()
         );
         assert_steady(&s, 1.0);
+    }
+
+    #[test]
+    #[ignore]
+    fn late_callbacks_settle_at_any_moment() {
+        // The clock model works in half-second buckets, so the moment matters.
+        for stream in [Stream::Playback, Stream::Capture] {
+            let (mut slowest, mut furthest) = (0.0f64, 0.0f64);
+            for step in 0..10 {
+                for seed in 1..=4 {
+                    let until_s = 6.0 + step as f64 * 0.05;
+                    let (landing, after) = assert_recovers(stream, until_s, seed);
+                    slowest = slowest.max(landing);
+                    furthest = furthest.max(after.min_ms.abs()).max(after.max_ms.abs());
+                }
+            }
+            println!(
+                "{stream:?} callbacks 4 ms late until 6.00..6.45 s, 4 seeds each: back within 2 ms after at most {slowest:.2} s, then at most {furthest:.3} ms off"
+            );
+        }
     }
 
     #[test]
