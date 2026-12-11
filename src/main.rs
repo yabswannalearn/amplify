@@ -2,6 +2,7 @@ mod audio;
 #[allow(dead_code)] // shared with examples/latency_probe.rs, which uses items the app does not
 mod calibrate;
 
+mod console;
 mod controller;
 mod engine;
 mod fanout;
@@ -129,11 +130,7 @@ fn main() {
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        None => gui::run(Controller::new(
-            profiles::default_path(),
-            audio::list_devices,
-            Box::new(start_engine),
-        )),
+        None => open_window(),
         Some("list") => {
             print_devices(&audio::list_devices()?);
             Ok(())
@@ -144,6 +141,27 @@ fn run() -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// Opens the window and returns when it is closed. Started by double-click, amplify has a
+/// console window to itself and closes it; errors then go into a message box, because
+/// printed text would be lost.
+fn open_window() -> Result<(), String> {
+    let no_console = console::close_own();
+    if no_console {
+        std::panic::set_hook(Box::new(|panic| {
+            console::show_error(&format!("amplify hit an internal error.\n\n{panic}"));
+        }));
+    }
+    let result = gui::run(Controller::new(
+        profiles::default_path(),
+        audio::list_devices,
+        Box::new(start_engine),
+    ));
+    if no_console && let Err(e) = &result {
+        console::show_error(e);
+    }
+    result
 }
 
 /// How the window starts a real engine.
