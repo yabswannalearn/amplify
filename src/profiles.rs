@@ -19,7 +19,7 @@
 //! the Windows default output; a missing or empty `microphone` means none chosen. A
 //! missing `enabled` means false. Values are written with `\\`, `\t`, `\n` and `\r`
 //! escaped, so any device name survives a round trip. Bad lines produce a warning and are
-//! skipped.
+//! skipped. So does a section with any other name, together with all its lines.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -105,10 +105,19 @@ struct PendingSpeaker {
     settings: SpeakerSettings,
 }
 
+/// What the lines being read belong to.
+enum Section {
+    Global,
+    Speaker(PendingSpeaker),
+    /// A section this version does not know. Its lines are skipped: they must not change
+    /// the speaker or the global settings above it.
+    Unknown,
+}
+
 fn parse(text: &str) -> (Settings, Vec<String>) {
     let mut settings = Settings::default();
     let mut warnings = Vec::new();
-    let mut current: Option<PendingSpeaker> = None;
+    let mut section = Section::Global;
     for (index, raw_line) in text.lines().enumerate() {
         let line_number = index + 1;
         let line = raw_line.trim_end_matches('\r');
@@ -116,25 +125,33 @@ fn parse(text: &str) -> (Settings, Vec<String>) {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let mut warn = |message: String| warnings.push(format!("line {line_number}: {message}"));
-        if trimmed == SPEAKER_SECTION {
-            finish_speaker(current.take(), &mut settings, &mut warnings);
-            current = Some(PendingSpeaker {
-                line_number,
-                name: None,
-                settings: SpeakerSettings::default(),
-            });
-            continue;
-        }
         if trimmed.starts_with('[') {
-            warn(format!("unknown section {trimmed}, ignored"));
+            let ended = std::mem::replace(&mut section, Section::Unknown);
+            finish_speaker(ended, &mut settings, &mut warnings);
+            if trimmed == SPEAKER_SECTION {
+                section = Section::Speaker(PendingSpeaker {
+                    line_number,
+                    name: None,
+                    settings: SpeakerSettings::default(),
+                });
+            } else {
+                warnings.push(format!(
+                    "line {line_number}: unknown section {trimmed}, its lines are ignored"
+                ));
+            }
             continue;
         }
+        let speaker = match &mut section {
+            Section::Unknown => continue,
+            Section::Global => None,
+            Section::Speaker(speaker) => Some(speaker),
+        };
+        let mut warn = |message: String| warnings.push(format!("line {line_number}: {message}"));
         let Some((key, value)) = split_key_value(line) else {
             warn(format!("expected `key = value`, got \"{trimmed}\""));
             continue;
         };
-        let applied = match current.as_mut() {
+        let applied = match speaker {
             Some(speaker) => apply_speaker_value(speaker, key, value),
             None => apply_global_value(&mut settings, key, value),
         };
@@ -142,7 +159,7 @@ fn parse(text: &str) -> (Settings, Vec<String>) {
             warn(message);
         }
     }
-    finish_speaker(current, &mut settings, &mut warnings);
+    finish_speaker(section, &mut settings, &mut warnings);
     (settings, warnings)
 }
 
@@ -214,12 +231,9 @@ fn apply_speaker_value(
     Ok(())
 }
 
-fn finish_speaker(
-    pending: Option<PendingSpeaker>,
-    settings: &mut Settings,
-    warnings: &mut Vec<String>,
-) {
-    let Some(pending) = pending else {
+/// Stores the speaker of a section that has ended. Other sections have nothing to store.
+fn finish_speaker(ended: Section, settings: &mut Settings, warnings: &mut Vec<String>) {
+    let Section::Speaker(pending) = ended else {
         return;
     };
     let Some(name) = pending.name else {
@@ -454,6 +468,36 @@ colour = red
         assert_eq!(settings.speaker("Speaker A").delay_ms, 0);
         assert_eq!(settings.speaker("Speaker A").volume, 0.5);
         assert_eq!(settings.speaker("Speaker B").delay_ms, 80);
+    }
+
+    #[test]
+    fn unknown_section_does_not_change_the_speaker_before_it() {
+        let text = "\
+[speaker]
+name = Speaker A
+delay_ms = 10
+[future]
+name = Speaker B
+delay_ms = 99
+not a setting
+[speaker]
+name = Speaker C
+delay_ms = 30
+";
+        let (settings, warnings) = parse(text);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("line 4:"), "{warnings:?}");
+        assert_eq!(settings.speakers.len(), 2, "{settings:?}");
+        assert_eq!(settings.speaker("Speaker A").delay_ms, 10);
+        assert_eq!(settings.speaker("Speaker C").delay_ms, 30);
+    }
+
+    #[test]
+    fn unknown_section_does_not_change_the_global_settings() {
+        let (settings, warnings) = parse("source = A\n[future]\nsource = B\nmicrophone = M\n");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(settings.source.as_deref(), Some("A"));
+        assert_eq!(settings.microphone, None);
     }
 
     #[test]
