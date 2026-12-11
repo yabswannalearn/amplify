@@ -19,10 +19,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 use audio::DeviceList;
-use controller::Controller;
+use controller::{Controller, RunningEngine};
 use engine::{
     CalibrationResult, CalibrationState, DeviceState, Engine, EngineConfig, Heard, LogLevel,
-    SpeakerConfig, SpeakerStatus, Status,
+    LogLine, SpeakerConfig, SpeakerStatus, Status,
 };
 use profiles::Settings;
 
@@ -132,6 +132,7 @@ fn run() -> Result<(), String> {
         None => gui::run(Controller::new(
             profiles::default_path(),
             audio::list_devices,
+            Box::new(start_engine),
         )),
         Some("list") => {
             print_devices(&audio::list_devices()?);
@@ -143,6 +144,11 @@ fn run() -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+/// How the window starts a real engine.
+fn start_engine(config: EngineConfig) -> Box<dyn RunningEngine> {
+    Box::new(Engine::start(config))
 }
 
 fn parse_play_args(args: &[String]) -> Result<PlayArgs, String> {
@@ -573,15 +579,10 @@ fn print_volume(status: &Status, index: usize) {
 
 fn print_status(status: &Status, log_seen: &mut u64) {
     let source = &status.source;
-    // The engine has one "running" state; for the source that means recording.
-    let source_state = match &source.state {
-        DeviceState::Playing => "recording".to_string(),
-        other => state_text(other),
-    };
     println!(
         "Source: {}  {}  {}  level {}  xruns {}",
         source.name,
-        source_state,
+        source_state_text(&source.state),
         rate_text(source.sample_rate),
         level_text(source.peak),
         source.xruns
@@ -607,12 +608,17 @@ fn print_status(status: &Status, log_seen: &mut u64) {
 fn print_new_log(status: &Status, log_seen: &mut u64) {
     let already_shown = *log_seen;
     for line in status.log.iter().filter(|l| l.seq > already_shown) {
-        match line.level {
-            LogLevel::Info => println!("{}", line.text),
-            LogLevel::Warning => println!("warning: {}", line.text),
-            LogLevel::Error => println!("error: {}", line.text),
-        }
+        println!("{}", log_text(line));
         *log_seen = line.seq;
+    }
+}
+
+/// One engine log line, marked when it is a warning or an error. Shared with the window.
+fn log_text(line: &LogLine) -> String {
+    match line.level {
+        LogLevel::Info => line.text.to_string(),
+        LogLevel::Warning => format!("warning: {}", line.text),
+        LogLevel::Error => format!("error: {}", line.text),
     }
 }
 
@@ -620,6 +626,16 @@ fn percent(volume: f32) -> u32 {
     (volume * MAX_VOLUME_PERCENT as f32).round() as u32
 }
 
+/// The engine has one "running" state; for the source that means recording. Shared with
+/// the window.
+fn source_state_text(state: &DeviceState) -> String {
+    match state {
+        DeviceState::Playing => "recording".into(),
+        other => state_text(other),
+    }
+}
+
+/// Shared with the window.
 fn state_text(state: &DeviceState) -> String {
     match state {
         DeviceState::Connecting => "connecting".into(),

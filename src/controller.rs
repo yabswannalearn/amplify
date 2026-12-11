@@ -4,21 +4,71 @@
 //!
 //! The device list is read on a helper thread, so a slow device query never freezes the
 //! window. The function that reads it is passed in, so tests never touch real devices.
+//!
+//! The engine is started through a function that is passed in too, for the same reason.
+//! Stopping an engine can block while a device is being opened, so it is dropped on a
+//! helper thread; a new engine starts only once the old one is gone.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::audio::DeviceList;
+use crate::engine::{Engine, EngineConfig, SpeakerConfig, Status};
 use crate::profiles::{self, Settings};
 
 /// How often the device list is read again on its own.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
 /// How often to look for the answer while a device query runs.
 const QUERY_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How often the running engine's status is read.
+const STATUS_INTERVAL: Duration = Duration::from_millis(100);
+/// Lines kept in the log; older ones are dropped.
+const MAX_LOG_LINES: usize = 200;
+
+/// Why Start is not possible.
+const WAITING_FOR_DEVICES: &str = "Waiting for the list of audio devices.";
+const NOTHING_TICKED: &str = "Tick a speaker to start.";
+const NO_SOURCE: &str = "No source: Windows has no default output.";
 
 /// Reads the devices now connected. `audio::list_devices` in the app.
 pub type ListDevices = fn() -> Result<DeviceList, String>;
+
+/// What the controller needs from a running engine. Dropping it stops it, which can block,
+/// so it must be able to move to a helper thread.
+pub trait RunningEngine: Send {
+    fn status(&self) -> Status;
+}
+
+impl RunningEngine for Engine {
+    fn status(&self) -> Status {
+        Engine::status(self)
+    }
+}
+
+/// Starts an engine. `Engine::start` in the app; a closure, so a test's fake can record
+/// what it was started with.
+pub type StartEngine = Box<dyn Fn(EngineConfig) -> Box<dyn RunningEngine>>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Playback {
+    Stopped,
+    Playing,
+    /// The old engine is stopping and a new one with the latest setup follows.
+    Restarting,
+    /// The engine is stopping and nothing follows.
+    Stopping,
+}
+
+struct Running {
+    engine: Box<dyn RunningEngine>,
+    config: EngineConfig,
+    /// `None` until the first status has been read.
+    status: Option<Status>,
+    /// `seq` of the last engine log line put in the log.
+    log_seen: u64,
+}
 
 /// One entry of the source picker.
 #[derive(Clone, Debug, PartialEq)]
@@ -42,6 +92,8 @@ pub struct SpeakerRow {
     pub name: String,
     pub enabled: bool,
     pub connected: bool,
+    /// State in words while the row plays in the running engine, `None` otherwise.
+    pub status: Option<String>,
 }
 
 pub struct Controller {
@@ -50,19 +102,31 @@ pub struct Controller {
     settings: Settings,
     /// `None` until the first list arrives.
     devices: Option<DeviceList>,
-    /// For the user, oldest first.
+    /// The log for the user, oldest first: the controller's messages and the engine's
+    /// log lines.
     messages: Vec<String>,
     list_devices: ListDevices,
     /// The answer of the device query that is running, if one is.
     query: Option<Receiver<Result<DeviceList, String>>>,
     last_query_start: Option<Instant>,
+    start_engine: StartEngine,
+    /// True from Start until Stop (or until a restart is not possible).
+    wanted_playing: bool,
+    engine: Option<Running>,
+    /// The helper thread that drops the previous engine, while it runs.
+    stopping: Option<JoinHandle<()>>,
+    last_status_read: Option<Instant>,
 }
 
 impl Controller {
     /// Loads the settings once. If the path is unknown or the file cannot be read, the
     /// window still works with default settings, says why, and saves nothing: an
     /// unreadable file is never overwritten.
-    pub fn new(settings_path: Result<PathBuf, String>, list_devices: ListDevices) -> Controller {
+    pub fn new(
+        settings_path: Result<PathBuf, String>,
+        list_devices: ListDevices,
+        start_engine: StartEngine,
+    ) -> Controller {
         let mut controller = Controller {
             settings_path: None,
             settings: Settings::default(),
@@ -71,6 +135,11 @@ impl Controller {
             list_devices,
             query: None,
             last_query_start: None,
+            start_engine,
+            wanted_playing: false,
+            engine: None,
+            stopping: None,
+            last_status_read: None,
         };
         let path = match settings_path {
             Ok(path) => path,
@@ -95,17 +164,59 @@ impl Controller {
     }
 
     /// Called often by the window. Starts a device query when one is due and takes in a
-    /// finished one. Returns how soon it wants to be called again.
+    /// finished one, finishes a stop, starts a wanted engine and reads the running
+    /// engine's status. Returns how soon it wants to be called again.
     pub fn tick(&mut self, now: Instant) -> Duration {
         self.take_query_result();
-        if self.query.is_none() && refresh_due(self.last_query_start, now) {
+        self.take_finished_stop();
+        self.start_if_wanted();
+        self.read_status(now);
+        if self.auto_refresh_due(now) {
             self.start_query(now);
+        }
+        if self.engine_busy() {
+            return STATUS_INTERVAL;
         }
         if self.query.is_some() {
             return QUERY_POLL_INTERVAL;
         }
         let last = self.last_query_start.unwrap_or(now);
         REFRESH_INTERVAL.saturating_sub(now.duration_since(last))
+    }
+
+    /// Starts copying the source to the ticked speakers; while the previous engine is still
+    /// stopping, once it is gone. A refused start says why in the log.
+    pub fn start(&mut self) {
+        self.wanted_playing = true;
+        self.start_if_wanted();
+    }
+
+    /// Stops the engine, and cancels a restart that has not happened yet.
+    pub fn stop(&mut self) {
+        self.wanted_playing = false;
+        self.begin_stop();
+    }
+
+    pub fn playback(&self) -> Playback {
+        match (&self.engine, &self.stopping) {
+            (Some(_), _) => Playback::Playing,
+            (None, Some(_)) if self.wanted_playing => Playback::Restarting,
+            (None, Some(_)) => Playback::Stopping,
+            (None, None) => Playback::Stopped,
+        }
+    }
+
+    /// Why Start is not possible now, or `None` when it is.
+    pub fn start_problem(&self) -> Option<&'static str> {
+        self.next_config().err()
+    }
+
+    /// The running engine's source and its state in words, once it is known.
+    pub fn source_status(&self) -> Option<String> {
+        let status = self.engine.as_ref()?.status.as_ref()?;
+        let source = &status.source;
+        let state = with_dropouts(crate::source_state_text(&source.state), source.xruns);
+        Some(format!("{}, {state}", source.name))
     }
 
     /// Reads the device list again now, unless a query is already running.
@@ -127,17 +238,23 @@ impl Controller {
         source_picker(&self.settings, self.devices.as_ref())
     }
 
-    /// The speaker rows, or `None` while no device list has arrived yet.
+    /// The speaker rows, or `None` while no device list has arrived yet. Rows that play in
+    /// the running engine carry its state.
     pub fn speaker_rows(&self) -> Option<Vec<SpeakerRow>> {
-        self.devices
-            .as_ref()
-            .map(|devices| speaker_rows(&self.settings, devices))
+        let devices = self.devices.as_ref()?;
+        let source = self.source(devices);
+        let mut rows = speaker_rows(&self.settings, devices, source.as_deref());
+        if let Some(status) = self.engine.as_ref().and_then(|r| r.status.as_ref()) {
+            for row in &mut rows {
+                row.status = speaker_status(status, &row.name);
+            }
+        }
+        Some(rows)
     }
 
     pub fn source_warning(&self) -> Option<&'static str> {
-        self.devices
-            .as_ref()
-            .and_then(|devices| source_warning(&self.settings, devices))
+        let devices = self.devices.as_ref()?;
+        source_warning(self.source(devices).as_deref(), devices)
     }
 
     pub fn messages(&self) -> &[String] {
@@ -148,6 +265,7 @@ impl Controller {
     pub fn choose_source(&mut self, source: Option<String>) {
         self.settings.source = source;
         self.save();
+        self.restart_if_changed();
     }
 
     /// Ticks or unticks a speaker. Saved at once.
@@ -158,6 +276,113 @@ impl Controller {
             .or_default()
             .enabled = enabled;
         self.save();
+        self.restart_if_changed();
+    }
+
+    /// While an engine runs, its source counts: it keeps it for its whole run, even when
+    /// the Windows default output changes.
+    fn source(&self, devices: &DeviceList) -> Option<String> {
+        match &self.engine {
+            Some(running) => running.config.source.clone(),
+            None => effective_source(&self.settings, devices),
+        }
+    }
+
+    /// The engine for the current settings and devices.
+    fn next_config(&self) -> Result<EngineConfig, &'static str> {
+        let devices = self.devices.as_ref().ok_or(WAITING_FOR_DEVICES)?;
+        engine_config(&self.settings, devices)
+    }
+
+    fn engine_busy(&self) -> bool {
+        self.engine.is_some() || self.stopping.is_some()
+    }
+
+    /// The device list is not read on its own while an engine runs or stops, so nothing
+    /// touches the devices needlessly while audio plays.
+    fn auto_refresh_due(&self, now: Instant) -> bool {
+        self.query.is_none() && !self.engine_busy() && refresh_due(self.last_query_start, now)
+    }
+
+    /// Starts an engine when one is wanted and none is running or stopping. When the
+    /// setup no longer allows it (for example nothing is ticked any more), playing ends.
+    fn start_if_wanted(&mut self) {
+        if !self.wanted_playing || self.engine_busy() {
+            return;
+        }
+        match self.next_config() {
+            Ok(config) => {
+                let engine = (self.start_engine)(config.clone());
+                self.engine = Some(Running {
+                    engine,
+                    config,
+                    status: None,
+                    log_seen: 0,
+                });
+                self.last_status_read = None;
+            }
+            Err(reason) => {
+                self.wanted_playing = false;
+                self.add_message(format!("Stopped. {reason}"));
+            }
+        }
+    }
+
+    /// The engine's source and speakers are fixed per run, so a change restarts it. The
+    /// restart itself happens in `tick` once the old engine has stopped, with the setup
+    /// of that moment.
+    fn restart_if_changed(&mut self) {
+        let Some(running) = &self.engine else {
+            return;
+        };
+        if self
+            .next_config()
+            .is_ok_and(|config| same_setup(&config, &running.config))
+        {
+            return;
+        }
+        self.begin_stop();
+    }
+
+    fn begin_stop(&mut self) {
+        let Some(running) = self.engine.take() else {
+            return;
+        };
+        let engine = running.engine;
+        self.stopping = Some(std::thread::spawn(move || drop(engine)));
+    }
+
+    fn take_finished_stop(&mut self) {
+        if !self.stopping.as_ref().is_some_and(JoinHandle::is_finished) {
+            return;
+        }
+        let Some(stopping) = self.stopping.take() else {
+            return;
+        };
+        if stopping.join().is_err() {
+            self.add_message("Stopping the audio failed unexpectedly.".into());
+        }
+    }
+
+    /// At most one `status()` call per `STATUS_INTERVAL`: each call resets the engine's
+    /// level meters, so nothing else may call it.
+    fn read_status(&mut self, now: Instant) {
+        let due = self
+            .last_status_read
+            .is_none_or(|last| now.duration_since(last) >= STATUS_INTERVAL);
+        if !due {
+            return;
+        }
+        let Some(running) = &mut self.engine else {
+            return;
+        };
+        self.last_status_read = Some(now);
+        let status = running.engine.status();
+        let lines = new_log_lines(&status, &mut running.log_seen);
+        running.status = Some(status);
+        for line in lines {
+            self.push_log(line);
+        }
     }
 
     fn save(&mut self) {
@@ -173,8 +398,15 @@ impl Controller {
     /// refresh does not fill the window.
     fn add_message(&mut self, message: String) {
         if self.messages.last() != Some(&message) {
-            self.messages.push(message);
+            self.push_log(message);
         }
+    }
+
+    fn push_log(&mut self, line: String) {
+        if self.messages.len() == MAX_LOG_LINES {
+            self.messages.remove(0);
+        }
+        self.messages.push(line);
     }
 
     fn start_query(&mut self, now: Instant) {
@@ -256,10 +488,14 @@ fn source_picker(settings: &Settings, devices: Option<&DeviceList>) -> SourcePic
 }
 
 /// The current outputs except the source, in device-list order, then the ticked saved
-/// speakers that are not connected, by name. The source is never a row.
-fn speaker_rows(settings: &Settings, devices: &DeviceList) -> Vec<SpeakerRow> {
-    let source = effective_source(settings, devices);
-    let is_source = |name: &String| Some(name) == source.as_ref();
+/// speakers that are not connected, by name. The source is never a row. Rows carry no
+/// state.
+fn speaker_rows(
+    settings: &Settings,
+    devices: &DeviceList,
+    source: Option<&str>,
+) -> Vec<SpeakerRow> {
+    let is_source = |name: &String| Some(name.as_str()) == source;
     let connected = devices
         .outputs
         .iter()
@@ -268,6 +504,7 @@ fn speaker_rows(settings: &Settings, devices: &DeviceList) -> Vec<SpeakerRow> {
             name: name.clone(),
             enabled: settings.speaker(name).enabled,
             connected: true,
+            status: None,
         });
     let missing = settings
         .speakers
@@ -279,15 +516,16 @@ fn speaker_rows(settings: &Settings, devices: &DeviceList) -> Vec<SpeakerRow> {
             name: name.clone(),
             enabled: true,
             connected: false,
+            status: None,
         });
     connected.chain(missing).collect()
 }
 
-/// Windows plays to its default output, so a different chosen source only carries sound
-/// when something plays on it.
-fn source_warning(settings: &Settings, devices: &DeviceList) -> Option<&'static str> {
-    let source = settings.source.as_ref()?;
-    if devices.default_output.as_ref() == Some(source) {
+/// Windows plays to its default output, so a source that is not the default output only
+/// carries sound when something plays on it.
+fn source_warning(source: Option<&str>, devices: &DeviceList) -> Option<&'static str> {
+    let source = source?;
+    if devices.default_output.as_deref() == Some(source) {
         return None;
     }
     Some(
@@ -300,12 +538,83 @@ pub fn not_connected_label(name: &str) -> String {
     format!("{name} (not connected)")
 }
 
+/// Every ticked row is a speaker, connected or not (the engine keeps looking for a missing
+/// one), in row order, with its saved delay and volume. The source is always passed as an
+/// exact name: the rows were computed against it, so it can never be a speaker too.
+fn engine_config(settings: &Settings, devices: &DeviceList) -> Result<EngineConfig, &'static str> {
+    let source = effective_source(settings, devices);
+    let speakers: Vec<SpeakerConfig> = speaker_rows(settings, devices, source.as_deref())
+        .into_iter()
+        .filter(|row| row.enabled)
+        .map(|row| {
+            let saved = settings.speaker(&row.name);
+            SpeakerConfig {
+                name: row.name,
+                delay_ms: saved.delay_ms,
+                volume: saved.volume,
+            }
+        })
+        .collect();
+    if speakers.is_empty() {
+        return Err(NOTHING_TICKED);
+    }
+    let source = source.ok_or(NO_SOURCE)?;
+    Ok(EngineConfig {
+        source: Some(source),
+        speakers,
+        keep_alive: true,
+    })
+}
+
+/// Same source and same speakers in the same order: no restart needed.
+fn same_setup(a: &EngineConfig, b: &EngineConfig) -> bool {
+    let names = |config: &EngineConfig| -> Vec<String> {
+        config.speakers.iter().map(|s| s.name.clone()).collect()
+    };
+    a.source == b.source && names(a) == names(b)
+}
+
+/// The engine log lines not shown yet, marked as the CLI marks them.
+fn new_log_lines(status: &Status, log_seen: &mut u64) -> Vec<String> {
+    let already_shown = *log_seen;
+    let mut lines = Vec::new();
+    for line in status.log.iter().filter(|l| l.seq > already_shown) {
+        lines.push(crate::log_text(line));
+        *log_seen = line.seq;
+    }
+    lines
+}
+
+/// The state of the speaker `name` in the running engine, if it plays there.
+fn speaker_status(status: &Status, name: &str) -> Option<String> {
+    let speaker = status.speakers.iter().find(|s| s.name == name)?;
+    Some(with_dropouts(
+        crate::state_text(&speaker.state),
+        speaker.xruns,
+    ))
+}
+
+/// The dropout count is only worth showing once there are any.
+fn with_dropouts(state: String, xruns: u64) -> String {
+    match xruns {
+        0 => state,
+        1 => format!("{state}, 1 dropout"),
+        n => format!("{state}, {n} dropouts"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::{
+        CalibrationState, CalibrationStatus, DeviceState, LogLevel, LogLine, SourceStatus,
+        SpeakerStatus,
+    };
     use crate::profiles::SpeakerSettings;
     use std::fs;
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     const SPEAKERS: &str = "Speakers (Realtek(R) Audio)";
     const JBL: &str = "Headphones (JBL Flip 6)";
@@ -343,6 +652,145 @@ mod tests {
 
     fn no_devices() -> Result<DeviceList, String> {
         panic!("tests never query devices")
+    }
+
+    fn no_engine() -> StartEngine {
+        Box::new(|_: EngineConfig| -> Box<dyn RunningEngine> {
+            panic!("this test never starts an engine")
+        })
+    }
+
+    /// For tests that tick: the automatic refresh then reads the same list again.
+    fn same_devices() -> Result<DeviceList, String> {
+        Ok(devices())
+    }
+
+    fn rows_for(settings: &Settings, devices: &DeviceList) -> Vec<SpeakerRow> {
+        speaker_rows(
+            settings,
+            devices,
+            effective_source(settings, devices).as_deref(),
+        )
+    }
+
+    fn warning_for(settings: &Settings, devices: &DeviceList) -> Option<&'static str> {
+        source_warning(effective_source(settings, devices).as_deref(), devices)
+    }
+
+    /// What the fake engines share with the test.
+    #[derive(Default)]
+    struct Fake {
+        /// Every config an engine was started with, in order.
+        started: Mutex<Vec<EngineConfig>>,
+        /// What `status()` returns; a status without speakers when `None`.
+        status: Mutex<Option<Status>>,
+        /// A test holds it to keep a stop from finishing, like a device open that cannot
+        /// be interrupted.
+        stop_gate: Mutex<()>,
+        stopped: AtomicUsize,
+    }
+
+    impl Fake {
+        fn start_engine(self: &Arc<Self>) -> StartEngine {
+            let fake = self.clone();
+            Box::new(move |config: EngineConfig| -> Box<dyn RunningEngine> {
+                fake.started.lock().unwrap().push(config);
+                Box::new(FakeEngine { fake: fake.clone() })
+            })
+        }
+
+        /// The speaker names of every start, in order.
+        fn starts(&self) -> Vec<Vec<String>> {
+            let started = self.started.lock().unwrap();
+            started.iter().map(speaker_names).collect()
+        }
+    }
+
+    struct FakeEngine {
+        fake: Arc<Fake>,
+    }
+
+    impl RunningEngine for FakeEngine {
+        fn status(&self) -> Status {
+            let prepared = self.fake.status.lock().unwrap().clone();
+            prepared.unwrap_or_else(|| status_of(&[], DeviceState::Connecting))
+        }
+    }
+
+    impl Drop for FakeEngine {
+        fn drop(&mut self) {
+            // A poisoned gate only means a test failed; the stop still counts.
+            let _gate = self.fake.stop_gate.lock();
+            self.fake.stopped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn speaker_names(config: &EngineConfig) -> Vec<String> {
+        config.speakers.iter().map(|s| s.name.clone()).collect()
+    }
+
+    fn status_of(speakers: &[&str], state: DeviceState) -> Status {
+        Status {
+            source: SourceStatus {
+                name: SPEAKERS.into(),
+                state: state.clone(),
+                sample_rate: None,
+                peak: 0.0,
+                xruns: 0,
+            },
+            speakers: speakers
+                .iter()
+                .map(|name| SpeakerStatus {
+                    name: name.to_string(),
+                    state: state.clone(),
+                    sample_rate: None,
+                    delay_ms: 0,
+                    volume: 1.0,
+                    peak: 0.0,
+                    buffered_ms: 0.0,
+                    xruns: 0,
+                })
+                .collect(),
+            log: Vec::new(),
+            calibration: CalibrationStatus {
+                run: 0,
+                state: CalibrationState::Idle,
+            },
+        }
+    }
+
+    /// The test devices, JBL ticked and fake engines. No settings file: the first
+    /// message says so.
+    fn ready_to_play(fake: &Arc<Fake>, list_devices: ListDevices) -> Controller {
+        let mut controller = Controller::new(
+            Err("not in tests".into()),
+            list_devices,
+            fake.start_engine(),
+        );
+        controller.devices_arrived(Ok(devices()));
+        controller.set_speaker_enabled(JBL, true);
+        controller
+    }
+
+    /// The longest a test waits for the helper thread that stops an engine.
+    const WAIT_LIMIT: Duration = Duration::from_secs(5);
+    const WAIT_STEP: Duration = Duration::from_millis(1);
+
+    fn wait_until(controller: &mut Controller, what: &str, done: impl Fn(&Controller) -> bool) {
+        let deadline = Instant::now() + WAIT_LIMIT;
+        while !done(controller) {
+            assert!(Instant::now() < deadline, "timed out waiting until {what}");
+            std::thread::sleep(WAIT_STEP);
+            controller.tick(Instant::now());
+        }
+    }
+
+    fn is_playing(controller: &Controller) -> bool {
+        controller.playback() == Playback::Playing
+    }
+
+    fn is_stopped(controller: &Controller) -> bool {
+        controller.playback() == Playback::Stopped
     }
 
     /// A folder of its own per test, so tests running at the same time never share files.
@@ -386,21 +834,21 @@ mod tests {
 
     #[test]
     fn rows_are_the_outputs_except_the_source_in_list_order() {
-        let rows = speaker_rows(&settings_with_source(None), &devices());
+        let rows = rows_for(&settings_with_source(None), &devices());
         assert_eq!(row_names(&rows), [JBL, SONY]);
         assert!(rows.iter().all(|row| row.connected && !row.enabled));
     }
 
     #[test]
     fn rows_exclude_a_chosen_source() {
-        let rows = speaker_rows(&settings_with_source(Some(SONY)), &devices());
+        let rows = rows_for(&settings_with_source(Some(SONY)), &devices());
         assert_eq!(row_names(&rows), [SPEAKERS, JBL]);
     }
 
     #[test]
     fn no_rows_without_outputs() {
         let devices = DeviceList::default();
-        assert!(speaker_rows(&settings_with_source(None), &devices).is_empty());
+        assert!(rows_for(&settings_with_source(None), &devices).is_empty());
     }
 
     #[test]
@@ -409,13 +857,14 @@ mod tests {
         settings
             .speakers
             .insert("Headphones (JBL Charge 5)".into(), enabled_speaker());
-        let rows = speaker_rows(&settings, &devices());
+        let rows = rows_for(&settings, &devices());
         assert_eq!(
             rows.last(),
             Some(&SpeakerRow {
                 name: "Headphones (JBL Charge 5)".into(),
                 enabled: true,
                 connected: false,
+                status: None,
             })
         );
     }
@@ -427,7 +876,7 @@ mod tests {
             "Headphones (JBL Charge 5)".into(),
             SpeakerSettings::default(),
         );
-        let rows = speaker_rows(&settings, &devices());
+        let rows = rows_for(&settings, &devices());
         assert_eq!(row_names(&rows), [JBL, SONY]);
     }
 
@@ -438,7 +887,7 @@ mod tests {
             settings.speakers.insert(name.into(), enabled_speaker());
         }
         settings.speakers.insert(SONY.into(), enabled_speaker());
-        let rows = speaker_rows(&settings, &devices());
+        let rows = rows_for(&settings, &devices());
         assert_eq!(row_names(&rows), [JBL, SONY, "Speaker A", "Speaker B"]);
         assert!(rows[1].enabled && rows[1].connected);
     }
@@ -449,25 +898,22 @@ mod tests {
         settings
             .speakers
             .insert("Headphones (JBL Charge 5)".into(), enabled_speaker());
-        let rows = speaker_rows(&settings, &devices());
+        let rows = rows_for(&settings, &devices());
         assert_eq!(row_names(&rows), [SPEAKERS, JBL, SONY]);
     }
 
     #[test]
     fn no_warning_with_the_default_output() {
+        assert_eq!(warning_for(&settings_with_source(None), &devices()), None);
         assert_eq!(
-            source_warning(&settings_with_source(None), &devices()),
-            None
-        );
-        assert_eq!(
-            source_warning(&settings_with_source(Some(SPEAKERS)), &devices()),
+            warning_for(&settings_with_source(Some(SPEAKERS)), &devices()),
             None
         );
     }
 
     #[test]
     fn warning_when_the_chosen_source_is_not_the_default_output() {
-        assert!(source_warning(&settings_with_source(Some(JBL)), &devices()).is_some());
+        assert!(warning_for(&settings_with_source(Some(JBL)), &devices()).is_some());
     }
 
     #[test]
@@ -520,7 +966,7 @@ mod tests {
     #[test]
     fn nothing_is_shown_as_rows_before_the_first_device_list() {
         let dir = temp_dir("no-list");
-        let controller = Controller::new(Ok(dir.join("settings.txt")), no_devices);
+        let controller = Controller::new(Ok(dir.join("settings.txt")), no_devices, no_engine());
         let rows = controller.speaker_rows();
         let warning = controller.source_warning();
         fs::remove_dir_all(&dir).unwrap();
@@ -532,7 +978,7 @@ mod tests {
     fn ticking_a_row_creates_the_speaker_and_saves_it() {
         let dir = temp_dir("tick-new");
         let path = dir.join("settings.txt");
-        let mut controller = Controller::new(Ok(path.clone()), no_devices);
+        let mut controller = Controller::new(Ok(path.clone()), no_devices, no_engine());
         controller.devices_arrived(Ok(devices()));
         controller.set_speaker_enabled(JBL, true);
         let saved = load_saved(&path);
@@ -555,7 +1001,7 @@ mod tests {
             format!("[speaker]\nname = {JBL}\ndelay_ms = 120\nvolume = 0.5\nenabled = true\n"),
         )
         .unwrap();
-        let mut controller = Controller::new(Ok(path.clone()), no_devices);
+        let mut controller = Controller::new(Ok(path.clone()), no_devices, no_engine());
         controller.set_speaker_enabled(JBL, false);
         let saved = load_saved(&path);
         fs::remove_dir_all(&dir).unwrap();
@@ -573,7 +1019,7 @@ mod tests {
     fn choosing_a_source_saves_it_and_removes_it_from_the_rows() {
         let dir = temp_dir("choose-source");
         let path = dir.join("settings.txt");
-        let mut controller = Controller::new(Ok(path.clone()), no_devices);
+        let mut controller = Controller::new(Ok(path.clone()), no_devices, no_engine());
         controller.devices_arrived(Ok(devices()));
         controller.choose_source(Some(JBL.into()));
         let saved = load_saved(&path);
@@ -589,7 +1035,7 @@ mod tests {
     #[test]
     fn failed_device_query_keeps_the_old_list_and_reports_once() {
         let dir = temp_dir("query-fails");
-        let mut controller = Controller::new(Ok(dir.join("settings.txt")), no_devices);
+        let mut controller = Controller::new(Ok(dir.join("settings.txt")), no_devices, no_engine());
         controller.devices_arrived(Ok(devices()));
         controller.devices_arrived(Err("device service stopped".into()));
         controller.devices_arrived(Err("device service stopped".into()));
@@ -606,7 +1052,7 @@ mod tests {
         let dir = temp_dir("load-warnings");
         let path = dir.join("settings.txt");
         fs::write(&path, "colour = red\n").unwrap();
-        let controller = Controller::new(Ok(path), no_devices);
+        let controller = Controller::new(Ok(path), no_devices, no_engine());
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(controller.messages().len(), 1);
         assert!(
@@ -618,7 +1064,8 @@ mod tests {
 
     #[test]
     fn unknown_settings_path_is_reported() {
-        let mut controller = Controller::new(Err("APPDATA is not set".into()), no_devices);
+        let mut controller =
+            Controller::new(Err("APPDATA is not set".into()), no_devices, no_engine());
         controller.set_speaker_enabled(JBL, true);
         assert_eq!(
             controller.messages(),
@@ -632,12 +1079,301 @@ mod tests {
         let path = dir.join("settings.txt");
         // Not UTF-8, so it cannot be read as text.
         fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
-        let mut controller = Controller::new(Ok(path.clone()), no_devices);
+        let mut controller = Controller::new(Ok(path.clone()), no_devices, no_engine());
         controller.set_speaker_enabled(JBL, true);
         let bytes = fs::read(&path).unwrap();
         fs::remove_dir_all(&dir).unwrap();
         assert_eq!(bytes, [0xff, 0xfe, 0x00]);
         assert_eq!(controller.messages().len(), 1);
         assert!(controller.messages()[0].starts_with("Could not read the settings"));
+    }
+
+    #[test]
+    fn engine_config_has_the_ticked_rows_in_row_order_with_saved_values() {
+        let mut settings = settings_with_source(None);
+        let saved = [
+            (JBL, 0, 1.0),
+            (SONY, 120, 0.5),
+            ("Headphones (JBL Charge 5)", 30, 0.8),
+        ];
+        for (name, delay_ms, volume) in saved {
+            let speaker = SpeakerSettings {
+                delay_ms,
+                volume,
+                enabled: true,
+            };
+            settings.speakers.insert(name.into(), speaker);
+        }
+        let config = engine_config(&settings, &devices()).unwrap();
+        let speakers: Vec<(&str, u32, f32)> = config
+            .speakers
+            .iter()
+            .map(|s| (s.name.as_str(), s.delay_ms, s.volume))
+            .collect();
+        // The not connected speaker is included, after the connected ones.
+        assert_eq!(speakers, saved);
+        assert_eq!(config.source.as_deref(), Some(SPEAKERS));
+        assert!(config.keep_alive);
+    }
+
+    #[test]
+    fn engine_config_leaves_out_unticked_rows() {
+        let mut settings = settings_with_source(Some(SPEAKERS));
+        settings.speakers.insert(JBL.into(), enabled_speaker());
+        settings
+            .speakers
+            .insert(SONY.into(), SpeakerSettings::default());
+        let config = engine_config(&settings, &devices()).unwrap();
+        assert_eq!(speaker_names(&config), [JBL]);
+    }
+
+    #[test]
+    fn start_is_refused_with_nothing_ticked() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_play(&fake, same_devices);
+        controller.set_speaker_enabled(JBL, false);
+        assert_eq!(controller.start_problem(), Some(NOTHING_TICKED));
+        controller.start();
+        assert!(fake.starts().is_empty());
+        assert_eq!(controller.playback(), Playback::Stopped);
+    }
+
+    #[test]
+    fn start_is_refused_without_a_device_list() {
+        let fake = Arc::new(Fake::default());
+        let mut controller =
+            Controller::new(Err("not in tests".into()), no_devices, fake.start_engine());
+        controller.set_speaker_enabled(JBL, true);
+        assert_eq!(controller.start_problem(), Some(WAITING_FOR_DEVICES));
+        controller.start();
+        assert!(fake.starts().is_empty());
+    }
+
+    #[test]
+    fn start_is_refused_without_a_source() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_play(&fake, same_devices);
+        controller.devices_arrived(Ok(DeviceList {
+            default_output: None,
+            ..devices()
+        }));
+        assert_eq!(controller.start_problem(), Some(NO_SOURCE));
+        controller.start();
+        assert!(fake.starts().is_empty());
+    }
+
+    #[test]
+    fn start_then_stop_ends_with_no_engine() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_play(&fake, same_devices);
+        assert_eq!(controller.start_problem(), None);
+        controller.start();
+        assert_eq!(controller.playback(), Playback::Playing);
+        controller.stop();
+        wait_until(&mut controller, "stopped", is_stopped);
+        assert_eq!(fake.starts(), [[JBL]]);
+        assert_eq!(fake.stopped.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn ticking_while_playing_restarts_with_the_new_speakers() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_play(&fake, same_devices);
+        controller.start();
+        controller.set_speaker_enabled(SONY, true);
+        wait_until(&mut controller, "playing again", |c| {
+            is_playing(c) && fake.starts().len() == 2
+        });
+        assert_eq!(fake.starts(), [vec![JBL], vec![JBL, SONY]]);
+    }
+
+    #[test]
+    fn a_change_that_keeps_the_setup_does_not_restart() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_play(&fake, same_devices);
+        controller.start();
+        // The Windows default output is the source already.
+        controller.choose_source(Some(SPEAKERS.into()));
+        assert_eq!(controller.playback(), Playback::Playing);
+        assert_eq!(fake.starts().len(), 1);
+    }
+
+    #[test]
+    fn two_changes_during_one_stop_give_one_restart_with_the_latest_setup() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_play(&fake, same_devices);
+        let gate = fake.stop_gate.lock().unwrap();
+        controller.start();
+        controller.set_speaker_enabled(SONY, true);
+        controller.set_speaker_enabled(JBL, false);
+        controller.tick(Instant::now());
+        assert_eq!(controller.playback(), Playback::Restarting);
+        assert_eq!(
+            fake.starts().len(),
+            1,
+            "no start before the old engine is gone"
+        );
+        drop(gate);
+        wait_until(&mut controller, "playing again", is_playing);
+        controller.tick(Instant::now());
+        assert_eq!(fake.starts(), [[JBL], [SONY]]);
+    }
+
+    #[test]
+    fn unticking_the_last_speaker_stops() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_play(&fake, same_devices);
+        controller.start();
+        controller.set_speaker_enabled(JBL, false);
+        wait_until(&mut controller, "stopped", is_stopped);
+        assert_eq!(fake.starts().len(), 1);
+        assert_eq!(
+            controller.messages().last().map(String::as_str),
+            Some("Stopped. Tick a speaker to start.")
+        );
+    }
+
+    #[test]
+    fn stop_during_a_pending_restart_leaves_it_stopped() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_play(&fake, same_devices);
+        let gate = fake.stop_gate.lock().unwrap();
+        controller.start();
+        controller.set_speaker_enabled(SONY, true);
+        controller.stop();
+        assert_eq!(controller.playback(), Playback::Stopping);
+        drop(gate);
+        wait_until(&mut controller, "stopped", is_stopped);
+        assert_eq!(fake.starts().len(), 1);
+    }
+
+    #[test]
+    fn a_new_default_output_while_playing_changes_neither_rows_nor_source() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_play(&fake, same_devices);
+        controller.start();
+        controller.devices_arrived(Ok(DeviceList {
+            default_output: Some(JBL.into()),
+            ..devices()
+        }));
+        let rows = controller.speaker_rows().unwrap();
+        assert_eq!(row_names(&rows), [JBL, SONY]);
+        assert!(rows[0].enabled);
+        // The engine still records the old default output, which no longer gets the sound.
+        assert!(controller.source_warning().is_some());
+        assert_eq!(controller.playback(), Playback::Playing);
+        assert_eq!(fake.starts().len(), 1);
+    }
+
+    #[test]
+    fn automatic_refresh_pauses_while_playing() {
+        fn more_devices() -> Result<DeviceList, String> {
+            let mut devices = devices();
+            devices.outputs.push("Speakers (USB Audio)".into());
+            Ok(devices)
+        }
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_play(&fake, more_devices);
+        controller.start();
+        let later = Instant::now() + REFRESH_INTERVAL * 2;
+        assert_eq!(controller.tick(later), STATUS_INTERVAL);
+        assert!(!controller.auto_refresh_due(later));
+        assert!(controller.query.is_none());
+        controller.stop();
+        wait_until(&mut controller, "the new list arrives", |c| {
+            c.speaker_rows().unwrap().len() == 3
+        });
+    }
+
+    #[test]
+    fn engine_log_lines_appear_once_marked_and_stay_after_stop() {
+        let fake = Arc::new(Fake::default());
+        let mut status = status_of(&[JBL], DeviceState::Playing);
+        let line = |seq, level, text: &str| LogLine {
+            seq,
+            level,
+            text: text.into(),
+        };
+        status.log = vec![
+            line(1, LogLevel::Info, "source opened"),
+            line(2, LogLevel::Warning, "speaker is slow"),
+            line(3, LogLevel::Error, "speaker failed"),
+        ];
+        *fake.status.lock().unwrap() = Some(status);
+        let mut controller = ready_to_play(&fake, same_devices);
+        controller.start();
+        let start = Instant::now();
+        for step in 0..3 {
+            controller.tick(start + STATUS_INTERVAL * step);
+        }
+        let expected = [
+            "source opened",
+            "warning: speaker is slow",
+            "error: speaker failed",
+        ];
+        // The first message says the settings are not saved.
+        assert_eq!(controller.messages()[1..], expected);
+        controller.stop();
+        wait_until(&mut controller, "stopped", is_stopped);
+        assert_eq!(controller.messages()[1..], expected);
+    }
+
+    #[test]
+    fn the_log_is_capped() {
+        let mut controller = Controller::new(Err("not in tests".into()), no_devices, no_engine());
+        let extra = 5;
+        for i in 0..MAX_LOG_LINES + extra {
+            controller.devices_arrived(Err(format!("error {i}")));
+        }
+        let messages = controller.messages();
+        assert_eq!(messages.len(), MAX_LOG_LINES);
+        // The settings message and the first errors are gone.
+        assert_eq!(
+            messages[0],
+            format!("Could not read the audio devices: error {extra}")
+        );
+        assert_eq!(
+            messages.last().unwrap(),
+            &format!(
+                "Could not read the audio devices: error {}",
+                MAX_LOG_LINES + extra - 1
+            )
+        );
+    }
+
+    #[test]
+    fn a_playing_speaker_shows_its_state_and_dropouts() {
+        let fake = Arc::new(Fake::default());
+        let mut status = status_of(&[JBL], DeviceState::Playing);
+        status.speakers[0].state = DeviceState::Reconnecting {
+            reason: "device gone".into(),
+        };
+        status.speakers[0].xruns = 2;
+        status.source.xruns = 1;
+        *fake.status.lock().unwrap() = Some(status);
+        let mut controller = ready_to_play(&fake, same_devices);
+        controller.start();
+        assert_eq!(controller.speaker_rows().unwrap()[0].status, None);
+        controller.tick(Instant::now());
+        let rows = controller.speaker_rows().unwrap();
+        assert_eq!(
+            rows[0].status.as_deref(),
+            Some("reconnecting (device gone), 2 dropouts")
+        );
+        assert_eq!(rows[1].name, SONY);
+        assert_eq!(rows[1].status, None, "not part of the engine");
+        assert_eq!(
+            controller.source_status().as_deref(),
+            Some("Speakers (Realtek(R) Audio), recording, 1 dropout")
+        );
+    }
+
+    #[test]
+    fn dropping_the_controller_stops_the_engine() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_play(&fake, same_devices);
+        controller.start();
+        drop(controller);
+        assert_eq!(fake.stopped.load(Ordering::SeqCst), 1);
     }
 }

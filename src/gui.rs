@@ -5,10 +5,12 @@ use std::time::Instant;
 
 use eframe::egui;
 
-use crate::controller::{self, Controller};
+use crate::controller::{self, Controller, Playback};
 
 const TITLE: &str = "amplify";
-const WINDOW_SIZE: [f32; 2] = [520.0, 420.0];
+const WINDOW_SIZE: [f32; 2] = [560.0, 560.0];
+/// The log shows about this many points of lines and scrolls for the rest.
+const LOG_HEIGHT: f32 = 140.0;
 
 /// Opens the window and returns when it is closed.
 pub fn run(controller: Controller) -> Result<(), String> {
@@ -44,8 +46,10 @@ impl eframe::App for Window {
                         ui.label(warning);
                     }
                     ui.separator();
+                    self.playback(ui);
+                    ui.separator();
                     self.speaker_rows(ui);
-                    self.messages(ui);
+                    self.log(ui);
                 });
         });
     }
@@ -72,6 +76,44 @@ impl Window {
         }
     }
 
+    /// Start, or Stop while playing, and the source's state.
+    fn playback(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| match self.controller.playback() {
+            Playback::Stopped => {
+                let problem = self.controller.start_problem();
+                if ui
+                    .add_enabled(problem.is_none(), egui::Button::new("Start"))
+                    .clicked()
+                {
+                    self.controller.start();
+                    // Read the new engine's status soon instead of at the next refresh.
+                    ui.ctx().request_repaint();
+                }
+                if let Some(problem) = problem {
+                    ui.label(problem);
+                }
+            }
+            Playback::Playing => self.stop_button(ui),
+            Playback::Restarting => {
+                self.stop_button(ui);
+                ui.label("Restarting...");
+            }
+            Playback::Stopping => {
+                ui.add_enabled(false, egui::Button::new("Start"));
+                ui.label("Stopping...");
+            }
+        });
+        if let Some(source) = self.controller.source_status() {
+            ui.label(format!("Source: {source}"));
+        }
+    }
+
+    fn stop_button(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Stop").clicked() {
+            self.controller.stop();
+        }
+    }
+
     fn speaker_rows(&mut self, ui: &mut egui::Ui) {
         let Some(rows) = self.controller.speaker_rows() else {
             ui.label("Reading the audio devices...");
@@ -89,20 +131,30 @@ impl Window {
                 controller::not_connected_label(&row.name)
             };
             let mut enabled = row.enabled;
-            if ui.checkbox(&mut enabled, label).changed() {
-                self.controller.set_speaker_enabled(&row.name, enabled);
-            }
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut enabled, label).changed() {
+                    self.controller.set_speaker_enabled(&row.name, enabled);
+                }
+                if let Some(status) = &row.status {
+                    ui.label(status.as_str());
+                }
+            });
         }
     }
 
-    fn messages(&self, ui: &mut egui::Ui) {
-        let messages = self.controller.messages();
-        if messages.is_empty() {
-            return;
-        }
+    /// Oldest line first; stays at the newest line.
+    fn log(&self, ui: &mut egui::Ui) {
         ui.separator();
-        for message in messages {
-            ui.label(message.as_str());
-        }
+        ui.label("Log:");
+        egui::ScrollArea::vertical()
+            .id_salt("log")
+            .max_height(LOG_HEIGHT)
+            .auto_shrink([false, true])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for line in self.controller.messages() {
+                    ui.label(line.as_str());
+                }
+            });
     }
 }
