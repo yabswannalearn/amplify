@@ -76,11 +76,15 @@ impl SpeakerShared {
     /// Replaces the buffer with one for new sample rates, keeping the delay.
     pub fn rebuild_buffer(&self, source_rate: u32, output_rate: u32) {
         let fresh = SpeakerBuffer::new(source_rate, output_rate, self.delay_ms());
-        if let Some(mut buffer) = self.lock() {
-            *buffer = fresh;
-            // The delay may have changed between building and locking.
-            buffer.set_delay_ms(self.delay_ms());
-        }
+        let Some(mut buffer) = self.lock() else {
+            return;
+        };
+        let old = std::mem::replace(&mut *buffer, fresh);
+        // The delay may have changed between building and locking.
+        buffer.set_delay_ms(self.delay_ms());
+        drop(buffer);
+        // Freed only now: the audio callbacks wait for the lock, and freeing takes time.
+        drop(old);
     }
 
     pub fn reset_buffer(&self) {
