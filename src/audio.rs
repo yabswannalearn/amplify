@@ -2,6 +2,7 @@
 //! capture, playback and keep-alive streams with their callbacks.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -308,15 +309,27 @@ where
     let channels = config.channels as usize;
     // One second of room, so the callback never needs to grow it.
     let mut frames: Vec<Frame> = Vec::with_capacity(config.sample_rate as usize);
+    let delivered = Arc::new(AtomicBool::new(false));
+    let has_delivered = delivered.clone();
     device.build_input_stream::<T, _, _>(
         config,
         move |data: &[T], _| {
             let now = Instant::now();
+            delivered.store(true, Ordering::Relaxed);
             frames.clear();
             frames.extend(data.chunks(channels).map(to_stereo));
             fanout.push(&frames, now);
         },
-        move |error| errors.report(error),
+        move |error| {
+            // Windows marks the first packet of a loopback recording as a break in the
+            // audio, and cpal reports that as an xrun just before the first callback.
+            // Nothing was lost, so it is not a dropout.
+            let start_of_stream = !has_delivered.load(Ordering::Relaxed);
+            if start_of_stream && error.kind() == cpal::ErrorKind::Xrun {
+                return;
+            }
+            errors.report(error)
+        },
         Some(OPEN_TIMEOUT),
     )
 }
