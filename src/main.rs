@@ -389,6 +389,8 @@ fn run_line(session: &Session, line: &str, settings: &mut Settings, log_seen: &m
         }
         Command::Calibrate { level_db } => match microphone {
             None => println!("{NO_MICROPHONE_HELP}"),
+            // The engine would ignore the request.
+            Some(_) if calibrating(engine) => println!("A calibration is already running."),
             Some(name) => {
                 println!(
                     "Calibrating with \"{name}\": each speaker plays a short sweep in turn. \
