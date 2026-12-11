@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::audio::DeviceList;
 use crate::engine::{
-    CalibrationResult, CalibrationState, Engine, EngineConfig, SpeakerConfig, Status,
+    CalibrationResult, CalibrationState, DeviceState, Engine, EngineConfig, SpeakerConfig, Status,
 };
 use crate::level::clamp_volume;
 use crate::profiles::{self, Settings};
@@ -46,6 +46,9 @@ pub const MIN_SYNC_LEVEL_DB: i32 = -40;
 pub const MAX_SYNC_LEVEL_DB: i32 = 0;
 
 /// Why a sync is not possible.
+/// A recording source that stays below the level meter's floor this long gets a hint.
+const SILENT_HINT_AFTER: Duration = Duration::from_secs(3);
+const SILENT_SOURCE: &str = "The source is silent. If something is playing, check that this      output is not muted or at 0% in Windows.";
 const NO_MICROPHONES: &str = "No microphone found. Connect one and press Refresh.";
 const NO_MICROPHONE: &str = "Choose a microphone to sync.";
 const NOT_PLAYING: &str = "Start playing to sync.";
@@ -117,6 +120,10 @@ struct Running {
     /// After a sync request: the run number the status showed then, until the status shows
     /// a newer run. The engine takes a moment to start it; meanwhile it counts as running.
     sync_requested: Option<u64>,
+    /// Since when the recording source has been below the level meter's floor.
+    silent_since: Option<Instant>,
+    /// True once that has lasted `SILENT_HINT_AFTER`.
+    silent: bool,
 }
 
 /// One entry of the source picker.
@@ -298,6 +305,13 @@ impl Controller {
     pub fn source_level(&self) -> Option<f32> {
         let status = self.engine.as_ref()?.status.as_ref()?;
         Some(level_fraction(status.source.peak))
+    }
+
+    /// A hint while the source records but has carried no sound for a while. Not during a
+    /// sync, which asks for silence.
+    pub fn silent_source_hint(&self) -> Option<&'static str> {
+        let silent = self.engine.as_ref()?.silent;
+        (silent && !self.syncing()).then_some(SILENT_SOURCE)
     }
 
     /// Reads the device list again now, unless a query is already running.
@@ -553,6 +567,8 @@ impl Controller {
                     log_seen: 0,
                     sync_handled: 0,
                     sync_requested: None,
+                    silent_since: None,
+                    silent: false,
                 });
                 self.last_status_read = None;
             }
@@ -614,6 +630,15 @@ impl Controller {
         self.last_status_read = Some(now);
         let status = running.engine.status();
         let lines = new_log_lines(&status, &mut running.log_seen);
+        let quiet = status.source.state == DeviceState::Playing
+            && level_fraction(status.source.peak) == 0.0;
+        running.silent_since = match quiet {
+            true => running.silent_since.or(Some(now)),
+            false => None,
+        };
+        running.silent = running
+            .silent_since
+            .is_some_and(|since| now.duration_since(since) >= SILENT_HINT_AFTER);
         running.status = Some(status);
         for line in lines {
             self.push_log(line);
@@ -1812,6 +1837,37 @@ mod tests {
             controller.source_status().as_deref(),
             Some("Speakers (Realtek(R) Audio), recording, 1 dropout")
         );
+    }
+
+    #[test]
+    fn a_source_that_stays_silent_gets_a_hint_until_it_carries_sound() {
+        let fake = Arc::new(Fake::default());
+        *fake.status.lock().unwrap() = Some(status_of(&[JBL], DeviceState::Playing));
+        let mut controller = ready_to_play(&fake, same_devices);
+        assert_eq!(controller.silent_source_hint(), None);
+        controller.start();
+        let start = Instant::now();
+        controller.tick(start);
+        assert_eq!(controller.silent_source_hint(), None, "not yet");
+        controller.tick(start + SILENT_HINT_AFTER);
+        assert_eq!(controller.silent_source_hint(), Some(SILENT_SOURCE));
+        let mut loud = status_of(&[JBL], DeviceState::Playing);
+        loud.source.peak = 0.5;
+        *fake.status.lock().unwrap() = Some(loud);
+        controller.tick(start + SILENT_HINT_AFTER + STATUS_INTERVAL);
+        assert_eq!(controller.silent_source_hint(), None);
+    }
+
+    #[test]
+    fn a_source_that_is_not_recording_yet_gets_no_silence_hint() {
+        let fake = Arc::new(Fake::default());
+        *fake.status.lock().unwrap() = Some(status_of(&[JBL], DeviceState::Connecting));
+        let mut controller = ready_to_play(&fake, same_devices);
+        controller.start();
+        let start = Instant::now();
+        controller.tick(start);
+        controller.tick(start + SILENT_HINT_AFTER);
+        assert_eq!(controller.silent_source_hint(), None);
     }
 
     #[test]

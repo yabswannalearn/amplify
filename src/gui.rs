@@ -128,6 +128,9 @@ impl Window {
                 }
             });
         }
+        if let Some(hint) = self.controller.silent_source_hint() {
+            ui.label(hint);
+        }
     }
 
     fn stop_button(&mut self, ui: &mut egui::Ui) {
