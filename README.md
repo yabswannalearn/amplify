@@ -20,7 +20,9 @@ The program is `target\release\amplify.exe`.
 3. Choose a setup:
 
 **Full control (recommended):** set the Windows default output to a device you don't listen to,
-for example the monitor with its own volume turned down. Tick both speakers.
+for example the monitor with its own volume turned down. Tick both speakers. Do not mute that
+output in Windows or set it to 0%: amplify copies what Windows sends to it, so its Windows volume
+is the master volume for all speakers.
 
 **Simple:** keep speaker A as the Windows default output and tick only speaker B. Speaker A
 plays directly and can't be delayed. Speaker B gets amplify's own delay (about 80 ms) on top of
@@ -38,7 +40,8 @@ its Bluetooth delay, so this only lines up if speaker A is the slower one.
 More about the window:
 
 - "Source" is the output amplify copies. Leave it on "Windows default output" unless your audio
-  plays on another output. The source is never in the speaker list.
+  plays on another output. The source is never in the speaker list. To use that device as a
+  speaker, make another output the source.
 - Changing the source or the ticked speakers while playing restarts the audio for a moment.
 - New devices appear by themselves while stopped. While playing, press Refresh.
 - If a speaker drops out (switched off, out of range), amplify keeps trying to reconnect it
