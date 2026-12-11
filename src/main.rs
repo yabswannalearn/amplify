@@ -807,6 +807,47 @@ mod tests {
     }
 
     #[test]
+    fn saving_a_delay_keeps_the_window_settings() {
+        let dir = std::env::temp_dir().join(format!("amplify-cli-save-{}", std::process::id()));
+        let path = dir.join("settings.txt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &path,
+            "source = Speakers (Realtek(R) Audio)\n\
+             microphone = Microphone (Realtek(R) Audio)\n\
+             [speaker]\nname = Headphones (JBL Flip 6)\nenabled = true\n",
+        )
+        .unwrap();
+        let (mut settings, _) = profiles::load(&path).unwrap();
+        let speaker = SpeakerStatus {
+            name: "Headphones (JBL Flip 6)".into(),
+            state: DeviceState::Playing,
+            sample_rate: Some(48_000),
+            delay_ms: 120,
+            volume: 0.5,
+            peak: 0.0,
+            buffered_ms: 0.0,
+            xruns: 0,
+        };
+        remember(&mut settings, &speaker);
+        save_settings(&settings, &path);
+        let (loaded, warnings) = profiles::load(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            loaded.source.as_deref(),
+            Some("Speakers (Realtek(R) Audio)")
+        );
+        assert_eq!(
+            loaded.microphone.as_deref(),
+            Some("Microphone (Realtek(R) Audio)")
+        );
+        let saved = loaded.speaker("Headphones (JBL Flip 6)");
+        assert!(saved.enabled);
+        assert_eq!((saved.delay_ms, saved.volume), (120, 0.5));
+    }
+
+    #[test]
     fn level_is_shown_in_decibels() {
         assert_eq!(level_text(0.0), "-inf dB");
         assert_eq!(level_text(1.0), "0.0 dB");

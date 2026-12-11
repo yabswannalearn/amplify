@@ -1,19 +1,25 @@
-//! Saved settings: per speaker (keyed by exact device name) delay and volume.
+//! Saved settings: the window's source and microphone, and per speaker (keyed by exact
+//! device name) delay, volume and whether the window has it ticked.
 //!
 //! Plain text, one `key = value` per line, a `[speaker]` line starting each speaker:
 //!
 //! ```text
 //! # amplify settings
+//! source = Speakers (Realtek(R) Audio)
+//! microphone = Microphone (Realtek(R) Audio)
 //!
 //! [speaker]
 //! name = Speaker (JBL Flip 6)
 //! delay_ms = 120
 //! volume = 0.8
+//! enabled = true
 //! ```
 //!
-//! Lines before the first section are global settings (none yet). Values are written
-//! with `\\`, `\t`, `\n` and `\r` escaped, so any device name survives a round trip.
-//! Bad lines produce a warning and are skipped.
+//! Lines before the first section are global settings. A missing or empty `source` means
+//! the Windows default output; a missing or empty `microphone` means none chosen. A
+//! missing `enabled` means false. Values are written with `\\`, `\t`, `\n` and `\r`
+//! escaped, so any device name survives a round trip. Bad lines produce a warning and are
+//! skipped.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -32,6 +38,8 @@ pub struct SpeakerSettings {
     pub delay_ms: u32,
     /// Slider position 0.0..=1.0, not the gain.
     pub volume: f32,
+    /// Ticked in the window. The CLI does not use it.
+    pub enabled: bool,
 }
 
 impl Default for SpeakerSettings {
@@ -39,12 +47,17 @@ impl Default for SpeakerSettings {
         Self {
             delay_ms: 0,
             volume: 1.0,
+            enabled: false,
         }
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
+    /// The window's source; `None` means the Windows default output.
+    pub source: Option<String>,
+    /// The window's calibration microphone.
+    pub microphone: Option<String>,
     pub speakers: BTreeMap<String, SpeakerSettings>,
 }
 
@@ -121,13 +134,12 @@ fn parse(text: &str) -> (Settings, Vec<String>) {
             warn(format!("expected `key = value`, got \"{trimmed}\""));
             continue;
         };
-        match current.as_mut() {
-            Some(speaker) => {
-                if let Err(message) = apply_speaker_value(speaker, key, value) {
-                    warn(message);
-                }
-            }
-            None => warn(format!("unknown setting \"{key}\", ignored")),
+        let applied = match current.as_mut() {
+            Some(speaker) => apply_speaker_value(speaker, key, value),
+            None => apply_global_value(&mut settings, key, value),
+        };
+        if let Err(message) = applied {
+            warn(message);
         }
     }
     finish_speaker(current, &mut settings, &mut warnings);
@@ -143,6 +155,24 @@ fn split_key_value(line: &str) -> Option<(&str, String)> {
     // Only the single space the writer puts after `=` is formatting; the rest is the value.
     let value = value.strip_prefix(' ').unwrap_or(value);
     Some((key, unescape(value)))
+}
+
+fn apply_global_value(settings: &mut Settings, key: &str, value: String) -> Result<(), String> {
+    match key {
+        "source" => settings.source = device_name(value),
+        "microphone" => settings.microphone = device_name(value),
+        other => return Err(format!("unknown setting \"{other}\", ignored")),
+    }
+    Ok(())
+}
+
+/// An empty value means "not set".
+fn device_name(value: String) -> Option<String> {
+    if value.trim().is_empty() {
+        None
+    } else {
+        Some(value)
+    }
 }
 
 fn apply_speaker_value(
@@ -171,6 +201,13 @@ fn apply_speaker_value(
                 return Err(format!("volume {volume} is outside 0 to 1, ignored"));
             }
             speaker.settings.volume = volume;
+        }
+        "enabled" => {
+            speaker.settings.enabled = match value.trim() {
+                "true" => true,
+                "false" => false,
+                _ => return Err(format!("enabled \"{value}\" is not true or false, ignored")),
+            };
         }
         other => return Err(format!("unknown speaker setting \"{other}\", ignored")),
     }
@@ -206,12 +243,19 @@ fn finish_speaker(
 
 fn format_settings(settings: &Settings) -> String {
     let mut text = String::from("# amplify settings\n");
+    if let Some(source) = &settings.source {
+        text.push_str(&format!("source = {}\n", escape(source)));
+    }
+    if let Some(microphone) = &settings.microphone {
+        text.push_str(&format!("microphone = {}\n", escape(microphone)));
+    }
     for (name, speaker) in &settings.speakers {
         text.push_str(&format!(
-            "\n{SPEAKER_SECTION}\nname = {}\ndelay_ms = {}\nvolume = {}\n",
+            "\n{SPEAKER_SECTION}\nname = {}\ndelay_ms = {}\nvolume = {}\nenabled = {}\n",
             escape(name),
             speaker.delay_ms,
-            speaker.volume
+            speaker.volume,
+            speaker.enabled
         ));
     }
     text
@@ -262,10 +306,28 @@ mod tests {
     fn settings_with(entries: &[(&str, u32, f32)]) -> Settings {
         let mut settings = Settings::default();
         for &(name, delay_ms, volume) in entries {
-            settings
-                .speakers
-                .insert(name.to_string(), SpeakerSettings { delay_ms, volume });
+            settings.speakers.insert(
+                name.to_string(),
+                SpeakerSettings {
+                    delay_ms,
+                    volume,
+                    enabled: false,
+                },
+            );
         }
+        settings
+    }
+
+    /// Every new value set, with a name that needs escaping as the source.
+    fn window_settings() -> Settings {
+        let mut settings = settings_with(&[("Headphones (JBL Flip 6)", 120, 0.8)]);
+        settings.source = Some("tab\there, back\\slash".into());
+        settings.microphone = Some("Microphone (Realtek(R) Audio)".into());
+        settings
+            .speakers
+            .get_mut("Headphones (JBL Flip 6)")
+            .unwrap()
+            .enabled = true;
         settings
     }
 
@@ -282,9 +344,75 @@ mod tests {
             Settings::default().speaker("Nope"),
             SpeakerSettings {
                 delay_ms: 0,
-                volume: 1.0
+                volume: 1.0,
+                enabled: false
             }
         );
+    }
+
+    #[test]
+    fn round_trips_source_microphone_and_enabled() {
+        let settings = window_settings();
+        let (parsed, warnings) = parse(&format_settings(&settings));
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(parsed, settings);
+    }
+
+    #[test]
+    fn source_name_is_written_escaped() {
+        let text = format_settings(&window_settings());
+        assert!(
+            text.contains("source = tab\\there, back\\\\slash\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn file_without_the_new_keys_loads_as_before() {
+        let text = "\
+# amplify settings
+
+[speaker]
+name = Speaker A
+delay_ms = 120
+volume = 0.8
+";
+        let (settings, warnings) = parse(text);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(settings.source, None);
+        assert_eq!(settings.microphone, None);
+        assert_eq!(
+            settings.speaker("Speaker A"),
+            SpeakerSettings {
+                delay_ms: 120,
+                volume: 0.8,
+                enabled: false
+            }
+        );
+    }
+
+    #[test]
+    fn empty_source_and_microphone_mean_not_set() {
+        let (settings, warnings) = parse("source =\nmicrophone = \n");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(settings.source, None);
+        assert_eq!(settings.microphone, None);
+    }
+
+    #[test]
+    fn invalid_enabled_warns_and_stays_off() {
+        let (settings, warnings) = parse("[speaker]\nname = A\nenabled = yes\n");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].starts_with("line 3:"), "{warnings:?}");
+        assert!(!settings.speaker("A").enabled);
+    }
+
+    #[test]
+    fn unknown_global_setting_warns() {
+        let (settings, warnings) = parse("speaker = A\nsource = B\n");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("unknown setting \"speaker\""));
+        assert_eq!(settings.source.as_deref(), Some("B"));
     }
 
     #[test]
