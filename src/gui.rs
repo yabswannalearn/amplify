@@ -147,9 +147,8 @@ impl Window {
         }
         ui.label("Speakers:");
         ui.add_enabled_ui(!self.controller.syncing(), |ui| {
-            for row in rows {
-                // Ids by name, so a row that appears above during a drag does not end it.
-                ui.push_id(&row.name, |ui| self.speaker_row(ui, &row));
+            for row in &rows {
+                self.speaker_row(ui, row);
             }
         });
     }
