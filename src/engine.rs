@@ -1474,9 +1474,10 @@ impl<B: Backend> Core<B> {
 }
 
 /// Recording sample (at the microphone rate) where plan frame 0 lies, from the callback
-/// times of the capture side and of the microphone. Both estimates are early-biased the
-/// same way (each is the least delayed callback), and an error common to both only moves
-/// every latency together.
+/// times of the capture side and of the microphone. Each estimate is the least delayed
+/// callback of its own stream. The two streams are not delayed alike, so the result is
+/// off by some amount, but by the same amount for every speaker: it moves all latencies
+/// together and does not change the delays, which follow from their differences.
 fn plan_start(progress: &PlanProgress, recorder: &Recorder) -> Option<f64> {
     let plan = progress.timeline.start()?;
     let recording = recorder.timeline().start()?;
