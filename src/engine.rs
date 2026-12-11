@@ -862,9 +862,22 @@ impl<B: Backend> Core<B> {
         std::iter::once(self.source.retry_at)
             .chain(std::iter::once(keep_alive))
             .chain(std::iter::once(calibration))
-            .chain(self.speakers.iter().map(|s| s.link.retry_at))
             .flatten()
+            .chain(self.speakers_to_open().map(|(_, at)| at))
             .min()
+    }
+
+    /// Speakers waiting to be opened, each with the time of its next attempt. None while a
+    /// calibration runs: an open can block this thread for seconds, and the recording has
+    /// room for only `PRE_ROLL_SECONDS` before the test sounds start. They are opened as
+    /// soon as the run is over.
+    fn speakers_to_open(&self) -> impl Iterator<Item = (usize, Instant)> + '_ {
+        let paused = self.calibration.is_some();
+        self.speakers
+            .iter()
+            .enumerate()
+            .filter(move |_| !paused)
+            .filter_map(|(index, speaker)| speaker.link.retry_at.map(|at| (index, at)))
     }
 
     fn shutdown(mut self) {
@@ -885,10 +898,9 @@ impl<B: Backend> Core<B> {
         if self.keep_alive_wanted() && self.keep_alive.retry_at.is_some_and(|at| at <= now) {
             return Some(Role::KeepAlive);
         }
-        self.speakers
-            .iter()
-            .position(|s| s.link.is_due(now))
-            .map(Role::Speaker)
+        self.speakers_to_open()
+            .find(|(_, at)| *at <= now)
+            .map(|(index, _)| Role::Speaker(index))
     }
 
     fn keep_alive_wanted(&self) -> bool {
@@ -2728,6 +2740,30 @@ mod tests {
         let status = h.calibrate_to_end(&mut room);
         assert!(done(&status).applied);
         assert_eq!(status.run, 1);
+    }
+
+    #[test]
+    fn lost_speaker_is_not_reopened_while_a_calibration_runs() {
+        let speakers = [JBL, SONY];
+        let world = calibration_world(&speakers);
+        let mut room = Room::new(&[path(30, 0.5), path(150, 0.3)]);
+        let mut h = Harness::playing(world.clone(), &speakers, &mut room);
+        world.lock().unwrap().outputs.remove(SONY);
+        h.report(&format!("playback:{SONY}"), ErrorKind::DeviceNotAvailable);
+        let attempts = || world.lock().unwrap().attempts_for(SONY);
+        let before = attempts();
+
+        h.start_calibration(1.0);
+        h.play(&mut room, 500);
+        assert!(matches!(
+            h.status().calibration.state,
+            CalibrationState::Running { .. }
+        ));
+        assert_eq!(attempts(), before);
+
+        // The first step after the run looks for the speaker again.
+        done(&h.calibrate_to_end(&mut room));
+        assert!(attempts() > before);
     }
 
     // ----- the handle, on a real engine thread with fake devices -----
