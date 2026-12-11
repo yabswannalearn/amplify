@@ -468,31 +468,42 @@ fn report_calibration(
 
 fn print_calibration(status: &Status, result: &CalibrationResult) {
     println!("Calibration result:");
+    for line in calibration_text(status, result) {
+        println!("{line}");
+    }
+}
+
+/// A finished calibration in words: one line per speaker, and a note when nothing was
+/// applied. Shared with the window.
+fn calibration_text(status: &Status, result: &CalibrationResult) -> Vec<String> {
+    let mut lines = Vec::new();
     for (i, (speaker, measured)) in status.speakers.iter().zip(&result.speakers).enumerate() {
         let delay = format!(
             "delay {} -> {} ms",
             measured.old_delay_ms, measured.new_delay_ms
         );
-        match &measured.heard {
+        let line = match &measured.heard {
             Heard::Yes { latency_ms } => {
-                println!(
+                format!(
                     "  {}. {}  latency {latency_ms:.1} ms  {delay}",
                     i + 1,
                     speaker.name
                 )
             }
             Heard::No { reason } => {
-                println!(
+                format!(
                     "  {}. {}  not heard: {reason}  {delay}",
                     i + 1,
                     speaker.name
                 )
             }
-        }
+        };
+        lines.push(line);
     }
     if !result.applied {
-        println!("Fewer than two speakers were heard, so every delay was kept.");
+        lines.push("Fewer than two speakers were heard, so every delay was kept.".into());
     }
+    lines
 }
 
 fn db_to_gain(db: f32) -> f32 {

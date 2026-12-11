@@ -8,6 +8,9 @@
 //! The engine is started through a function that is passed in too, for the same reason.
 //! Stopping an engine can block while a device is being opened, so it is dropped on a
 //! helper thread; a new engine starts only once the old one is gone.
+//!
+//! "Sync with microphone" runs the engine's calibration. While it runs the engine sets
+//! every delay itself, so the controller ignores changes to the setup until it ends.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -15,7 +18,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::audio::DeviceList;
-use crate::engine::{Engine, EngineConfig, SpeakerConfig, Status};
+use crate::engine::{
+    CalibrationResult, CalibrationState, Engine, EngineConfig, SpeakerConfig, Status,
+};
 use crate::level::clamp_volume;
 use crate::profiles::{self, Settings};
 use crate::speaker::MAX_DELAY_MS;
@@ -36,6 +41,18 @@ const WAITING_FOR_DEVICES: &str = "Waiting for the list of audio devices.";
 const NOTHING_TICKED: &str = "Tick a speaker to start.";
 const NO_SOURCE: &str = "No source: Windows has no default output.";
 
+/// The test sound level slider, in dB relative to the built-in level. Starts at the top.
+pub const MIN_SYNC_LEVEL_DB: i32 = -40;
+pub const MAX_SYNC_LEVEL_DB: i32 = 0;
+
+/// Why a sync is not possible.
+const NO_MICROPHONES: &str = "No microphone found. Connect one and press Refresh.";
+const NO_MICROPHONE: &str = "Choose a microphone to sync.";
+const NOT_PLAYING: &str = "Start playing to sync.";
+const SYNC_RUNNING: &str = "A sync is running.";
+/// First line of a finished sync's outcome.
+const SYNC_RESULT: &str = "Sync result:";
+
 /// Reads the devices now connected. `audio::list_devices` in the app.
 pub type ListDevices = fn() -> Result<DeviceList, String>;
 
@@ -47,6 +64,9 @@ pub trait RunningEngine: Send {
     fn set_delay_ms(&self, speaker: usize, delay_ms: u32);
     /// Slider position 0.0..=1.0.
     fn set_volume(&self, speaker: usize, volume: f32);
+    /// `microphone` is an exact device name; `level` scales the test sound (1.0 = built in).
+    fn start_calibration(&self, microphone: String, level: f32);
+    fn cancel_calibration(&self);
 }
 
 impl RunningEngine for Engine {
@@ -60,6 +80,14 @@ impl RunningEngine for Engine {
 
     fn set_volume(&self, speaker: usize, volume: f32) {
         Engine::set_volume(self, speaker, volume);
+    }
+
+    fn start_calibration(&self, microphone: String, level: f32) {
+        Engine::start_calibration(self, microphone, level);
+    }
+
+    fn cancel_calibration(&self) {
+        Engine::cancel_calibration(self);
     }
 }
 
@@ -84,6 +112,11 @@ struct Running {
     status: Option<Status>,
     /// `seq` of the last engine log line put in the log.
     log_seen: u64,
+    /// The last calibration run whose end has been acted on. Each engine counts from 0.
+    sync_handled: u64,
+    /// After a sync request: the run number the status showed then, until the status shows
+    /// a newer run. The engine takes a moment to start it; meanwhile it counts as running.
+    sync_requested: Option<u64>,
 }
 
 /// One entry of the source picker.
@@ -99,6 +132,21 @@ pub struct SourcePicker {
     pub choices: Vec<SourceChoice>,
     /// Index into `choices` of the current setting.
     pub selected: usize,
+}
+
+/// One entry of the microphone picker.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MicrophoneChoice {
+    /// Exact device name, the value for `Settings::microphone`.
+    pub name: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MicrophonePicker {
+    pub choices: Vec<MicrophoneChoice>,
+    /// Index into `choices` of the saved microphone; `None` before one is chosen.
+    pub selected: Option<usize>,
 }
 
 /// One speaker tick box, with its saved delay and volume.
@@ -137,6 +185,10 @@ pub struct Controller {
     /// The helper thread that drops the previous engine, while it runs.
     stopping: Option<JoinHandle<()>>,
     last_status_read: Option<Instant>,
+    /// Test sound level for the next sync, in dB relative to the built-in level. Not saved.
+    sync_level_db: i32,
+    /// The last finished sync in words. Kept until the next sync starts.
+    sync_outcome: Vec<String>,
 }
 
 impl Controller {
@@ -161,6 +213,8 @@ impl Controller {
             engine: None,
             stopping: None,
             last_status_read: None,
+            sync_level_db: MAX_SYNC_LEVEL_DB,
+            sync_outcome: Vec::new(),
         };
         let path = match settings_path {
             Ok(path) => path,
@@ -289,15 +343,21 @@ impl Controller {
         &self.messages
     }
 
-    /// `None` means the Windows default output. Saved at once.
+    /// `None` means the Windows default output. Saved at once. Ignored during a sync.
     pub fn choose_source(&mut self, source: Option<String>) {
+        if self.syncing() {
+            return;
+        }
         self.settings.source = source;
         self.save();
         self.restart_if_changed();
     }
 
-    /// Ticks or unticks a speaker. Saved at once.
+    /// Ticks or unticks a speaker. Saved at once. Ignored during a sync.
     pub fn set_speaker_enabled(&mut self, name: &str, enabled: bool) {
+        if self.syncing() {
+            return;
+        }
         self.speaker_settings(name).enabled = enabled;
         self.save();
         self.restart_if_changed();
@@ -305,7 +365,11 @@ impl Controller {
 
     /// Sets a speaker's delay, clamped to 0..=`MAX_DELAY_MS`. Takes effect at once when the
     /// speaker plays in the running engine. Not saved: call `save` when the edit is done.
+    /// Ignored during a sync, which sets the delays itself.
     pub fn set_delay_ms(&mut self, name: &str, delay_ms: u32) {
+        if self.syncing() {
+            return;
+        }
         let delay_ms = delay_ms.min(MAX_DELAY_MS);
         self.speaker_settings(name).delay_ms = delay_ms;
         if let Some((engine, index)) = self.engine_speaker(name) {
@@ -315,6 +379,9 @@ impl Controller {
 
     /// Sets a speaker's volume, clamped to 0..=100 %. Like `set_delay_ms`.
     pub fn set_volume_percent(&mut self, name: &str, percent: u32) {
+        if self.syncing() {
+            return;
+        }
         let volume =
             percent.min(crate::MAX_VOLUME_PERCENT) as f32 / crate::MAX_VOLUME_PERCENT as f32;
         self.speaker_settings(name).volume = volume;
@@ -331,6 +398,95 @@ impl Controller {
         if let Err(e) = profiles::save(path, &self.settings) {
             self.add_message(format!("Could not save the settings: {e}"));
         }
+    }
+
+    pub fn microphone_picker(&self) -> MicrophonePicker {
+        microphone_picker(&self.settings, self.devices.as_ref())
+    }
+
+    /// Saved at once. Opens nothing: the engine opens the microphone when a sync starts.
+    /// Ignored during a sync.
+    pub fn choose_microphone(&mut self, name: String) {
+        if self.syncing() {
+            return;
+        }
+        self.settings.microphone = Some(name);
+        self.save();
+    }
+
+    pub fn sync_level_db(&self) -> i32 {
+        self.sync_level_db
+    }
+
+    /// Clamped to `MIN_SYNC_LEVEL_DB..=MAX_SYNC_LEVEL_DB`.
+    pub fn set_sync_level_db(&mut self, level_db: i32) {
+        self.sync_level_db = level_db.clamp(MIN_SYNC_LEVEL_DB, MAX_SYNC_LEVEL_DB);
+    }
+
+    /// Why a sync is not possible now, or `None` when it is.
+    pub fn sync_problem(&self) -> Option<&'static str> {
+        if self.settings.microphone.is_none() {
+            let none_found = self.devices.as_ref().is_some_and(|d| d.inputs.is_empty());
+            return Some(if none_found {
+                NO_MICROPHONES
+            } else {
+                NO_MICROPHONE
+            });
+        }
+        if self.engine.is_none() {
+            return Some(NOT_PLAYING);
+        }
+        if self.syncing() {
+            return Some(SYNC_RUNNING);
+        }
+        None
+    }
+
+    /// Every playing speaker plays a test sound in turn into the chosen microphone, and the
+    /// engine sets the delays that line them up. A refused start says why in the log.
+    pub fn start_sync(&mut self) {
+        if let Some(problem) = self.sync_problem() {
+            self.add_message(format!("Cannot sync. {problem}"));
+            return;
+        }
+        let (Some(running), Some(microphone)) = (&mut self.engine, &self.settings.microphone)
+        else {
+            return;
+        };
+        let level = crate::db_to_gain(self.sync_level_db as f32);
+        running.engine.start_calibration(microphone.clone(), level);
+        let run = running.status.as_ref().map_or(0, |s| s.calibration.run);
+        running.sync_requested = Some(run);
+        self.sync_outcome.clear();
+    }
+
+    /// The engine restores the delays it had before the sync.
+    pub fn cancel_sync(&mut self) {
+        if let Some(running) = &self.engine {
+            running.engine.cancel_calibration();
+        }
+    }
+
+    /// True from a sync request until the engine reports its end.
+    pub fn syncing(&self) -> bool {
+        self.sync_progress().is_some()
+    }
+
+    /// How far a running sync is, 0.0 to 1.0; `None` when none runs.
+    pub fn sync_progress(&self) -> Option<f32> {
+        let running = self.engine.as_ref()?;
+        let state = running.status.as_ref().map(|s| &s.calibration.state);
+        match state {
+            Some(CalibrationState::Running { progress }) => Some(*progress),
+            _ if running.sync_requested.is_some() => Some(0.0),
+            _ => None,
+        }
+    }
+
+    /// What the last finished sync found, in lines; empty before the first one ends and
+    /// while one runs.
+    pub fn sync_outcome(&self) -> &[String] {
+        &self.sync_outcome
     }
 
     fn speaker_settings(&mut self, name: &str) -> &mut profiles::SpeakerSettings {
@@ -388,6 +544,8 @@ impl Controller {
                     config,
                     status: None,
                     log_seen: 0,
+                    sync_handled: 0,
+                    sync_requested: None,
                 });
                 self.last_status_read = None;
             }
@@ -453,6 +611,53 @@ impl Controller {
         for line in lines {
             self.push_log(line);
         }
+        self.take_sync_end();
+    }
+
+    /// Acts once on the end of each sync run, keyed by its run number: a run can also end
+    /// in the same step it starts (for example when the microphone is missing). Applied
+    /// delays are already in use by the engine; they are copied into the settings and
+    /// saved. Otherwise the engine kept or restored the old delays and nothing changes.
+    fn take_sync_end(&mut self) {
+        let Some(running) = &mut self.engine else {
+            return;
+        };
+        let Some(status) = &running.status else {
+            return;
+        };
+        let run = status.calibration.run;
+        if running
+            .sync_requested
+            .is_some_and(|requested| run > requested)
+        {
+            running.sync_requested = None;
+        }
+        if run <= running.sync_handled {
+            return;
+        }
+        let new_delays = match &status.calibration.state {
+            CalibrationState::Done(result) => {
+                self.sync_outcome = vec![SYNC_RESULT.to_string()];
+                self.sync_outcome
+                    .extend(crate::calibration_text(status, result));
+                result
+                    .applied
+                    .then(|| applied_delays(&running.config, result))
+            }
+            CalibrationState::Failed { reason } => {
+                self.sync_outcome = vec![sync_failed_text(reason)];
+                None
+            }
+            CalibrationState::Idle | CalibrationState::Running { .. } => return,
+        };
+        running.sync_handled = run;
+        let Some(new_delays) = new_delays else {
+            return;
+        };
+        for (name, delay_ms) in new_delays {
+            self.speaker_settings(&name).delay_ms = delay_ms;
+        }
+        self.save();
     }
 
     /// The same message twice in a row is shown once, so an error that repeats on every
@@ -638,6 +843,56 @@ fn engine_config(settings: &Settings, devices: &DeviceList) -> Result<EngineConf
     })
 }
 
+/// The current inputs. A saved microphone that is not among them stays in the list, so it
+/// can stay selected: under its plain name when it is an output (the engine records an
+/// output in loopback), otherwise marked as not connected. Before the first device list
+/// there is nothing to mark.
+fn microphone_picker(settings: &Settings, devices: Option<&DeviceList>) -> MicrophonePicker {
+    let inputs = devices.map_or(&[][..], |d| &d.inputs[..]);
+    let mut choices: Vec<MicrophoneChoice> = inputs
+        .iter()
+        .map(|name| MicrophoneChoice {
+            name: name.clone(),
+            label: name.clone(),
+        })
+        .collect();
+    if let Some(saved) = &settings.microphone
+        && !inputs.contains(saved)
+    {
+        let known = devices.is_none_or(|d| d.outputs.contains(saved));
+        let label = if known {
+            saved.clone()
+        } else {
+            not_connected_label(saved)
+        };
+        choices.push(MicrophoneChoice {
+            name: saved.clone(),
+            label,
+        });
+    }
+    let selected = settings
+        .microphone
+        .as_ref()
+        .and_then(|saved| choices.iter().position(|choice| &choice.name == saved));
+    MicrophonePicker { choices, selected }
+}
+
+/// Each speaker's new delay, by name. The result lists the speakers in the engine's
+/// configuration order.
+fn applied_delays(config: &EngineConfig, result: &CalibrationResult) -> Vec<(String, u32)> {
+    config
+        .speakers
+        .iter()
+        .zip(&result.speakers)
+        .map(|(speaker, measured)| (speaker.name.clone(), measured.new_delay_ms))
+        .collect()
+}
+
+/// For every way a sync ends without a result, Cancel included.
+fn sync_failed_text(reason: &str) -> String {
+    format!("Sync did not finish: {reason}. The delays were kept.")
+}
+
 /// Same source and same speakers in the same order: no restart needed.
 fn same_setup(a: &EngineConfig, b: &EngineConfig) -> bool {
     let names = |config: &EngineConfig| -> Vec<String> {
@@ -695,7 +950,7 @@ fn with_dropouts(state: String, xruns: u64) -> String {
 mod tests {
     use super::*;
     use crate::engine::{
-        CalibrationState, CalibrationStatus, DeviceState, LogLevel, LogLine, SourceStatus,
+        CalibrationStatus, DeviceState, Heard, LogLevel, LogLine, SourceStatus, SpeakerCalibration,
         SpeakerStatus,
     };
     use crate::profiles::SpeakerSettings;
@@ -707,6 +962,7 @@ mod tests {
     const SPEAKERS: &str = "Speakers (Realtek(R) Audio)";
     const JBL: &str = "Headphones (JBL Flip 6)";
     const SONY: &str = "Headphones (Sony SRS-XB13)";
+    const MIC: &str = "Microphone (Realtek(R) Audio)";
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -715,7 +971,7 @@ mod tests {
     fn devices() -> DeviceList {
         DeviceList {
             outputs: names(&[SPEAKERS, JBL, SONY]),
-            inputs: names(&["Microphone (Realtek(R) Audio)"]),
+            inputs: names(&[MIC]),
             default_output: Some(SPEAKERS.into()),
         }
     }
@@ -778,6 +1034,15 @@ mod tests {
         stopped: AtomicUsize,
         /// Every delay and volume set on a running engine, in order.
         sets: Mutex<Vec<Set>>,
+        /// Every calibration call, in order.
+        calibrations: Mutex<Vec<Calibration>>,
+    }
+
+    /// A calibration call: microphone and level, or a cancel.
+    #[derive(Clone, Debug, PartialEq)]
+    enum Calibration {
+        Start(String, f32),
+        Cancel,
     }
 
     /// One call that sets a value on a running engine: speaker index and value.
@@ -827,6 +1092,22 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(Set::Volume(speaker, volume));
+        }
+
+        fn start_calibration(&self, microphone: String, level: f32) {
+            self.fake
+                .calibrations
+                .lock()
+                .unwrap()
+                .push(Calibration::Start(microphone, level));
+        }
+
+        fn cancel_calibration(&self) {
+            self.fake
+                .calibrations
+                .lock()
+                .unwrap()
+                .push(Calibration::Cancel);
         }
     }
 
@@ -1700,5 +1981,383 @@ mod tests {
         wait_until(&mut controller, "stopped", is_stopped);
         assert_eq!(levels(&controller), [None, None]);
         assert_eq!(controller.source_level(), None);
+    }
+
+    #[test]
+    fn microphone_choices_are_the_inputs_with_nothing_selected() {
+        let picker = microphone_picker(&settings_with_source(None), Some(&devices()));
+        let labels: Vec<&str> = picker.choices.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, [MIC]);
+        assert_eq!(picker.selected, None);
+    }
+
+    #[test]
+    fn no_microphone_choices_without_inputs() {
+        let picker = microphone_picker(&settings_with_source(None), Some(&DeviceList::default()));
+        assert!(picker.choices.is_empty());
+        assert_eq!(picker.selected, None);
+    }
+
+    #[test]
+    fn a_saved_output_stays_a_microphone_choice_under_its_name() {
+        let settings = Settings {
+            microphone: Some(SONY.into()),
+            ..Settings::default()
+        };
+        let picker = microphone_picker(&settings, Some(&devices()));
+        assert_eq!(picker.choices.len(), 2);
+        let selected = &picker.choices[picker.selected.unwrap()];
+        assert_eq!(
+            (selected.name.as_str(), selected.label.as_str()),
+            (SONY, SONY)
+        );
+    }
+
+    #[test]
+    fn a_saved_unknown_microphone_is_selected_and_marked() {
+        let settings = Settings {
+            microphone: Some("Microphone (USB Audio)".into()),
+            ..Settings::default()
+        };
+        let picker = microphone_picker(&settings, Some(&devices()));
+        let selected = &picker.choices[picker.selected.unwrap()];
+        assert_eq!(selected.name, "Microphone (USB Audio)");
+        assert_eq!(selected.label, "Microphone (USB Audio) (not connected)");
+    }
+
+    #[test]
+    fn choosing_a_microphone_saves_it_and_selects_it() {
+        let dir = temp_dir("choose-microphone");
+        let path = dir.join("settings.txt");
+        let mut controller = Controller::new(Ok(path.clone()), no_devices, no_engine());
+        controller.devices_arrived(Ok(devices()));
+        controller.choose_microphone(MIC.into());
+        let saved = load_saved(&path);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(saved.microphone.as_deref(), Some(MIC));
+        assert_eq!(controller.microphone_picker().selected, Some(0));
+    }
+
+    fn calibrations(fake: &Fake) -> Vec<Calibration> {
+        fake.calibrations.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn sync_is_refused_without_a_microphone() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_play(&fake, same_devices);
+        controller.start();
+        assert_eq!(controller.sync_problem(), Some(NO_MICROPHONE));
+        controller.start_sync();
+        assert!(calibrations(&fake).is_empty());
+        assert_eq!(
+            controller.messages().last().map(String::as_str),
+            Some("Cannot sync. Choose a microphone to sync.")
+        );
+    }
+
+    #[test]
+    fn without_any_microphone_the_reason_says_to_connect_one() {
+        let mut controller = Controller::new(Err("not in tests".into()), no_devices, no_engine());
+        assert_eq!(controller.sync_problem(), Some(NO_MICROPHONE));
+        controller.devices_arrived(Ok(DeviceList {
+            inputs: Vec::new(),
+            ..devices()
+        }));
+        assert_eq!(controller.sync_problem(), Some(NO_MICROPHONES));
+        controller.devices_arrived(Ok(devices()));
+        assert_eq!(controller.sync_problem(), Some(NO_MICROPHONE));
+    }
+
+    #[test]
+    fn sync_is_refused_while_stopped() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_play(&fake, same_devices);
+        controller.choose_microphone(MIC.into());
+        assert_eq!(controller.sync_problem(), Some(NOT_PLAYING));
+        controller.start_sync();
+        assert!(calibrations(&fake).is_empty());
+        assert!(!controller.syncing());
+    }
+
+    /// JBL ticked, the microphone chosen and playing; no settings file.
+    fn ready_to_sync(fake: &Arc<Fake>) -> Controller {
+        let mut controller = ready_to_play(fake, same_devices);
+        controller.choose_microphone(MIC.into());
+        controller.start();
+        controller
+    }
+
+    #[test]
+    fn a_sync_gets_the_microphone_and_full_level_by_default() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_sync(&fake);
+        assert_eq!(controller.sync_problem(), None);
+        controller.start_sync();
+        assert_eq!(calibrations(&fake), [Calibration::Start(MIC.into(), 1.0)]);
+    }
+
+    #[test]
+    fn a_sync_gets_the_gain_for_the_chosen_level() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_sync(&fake);
+        controller.set_sync_level_db(-20);
+        controller.start_sync();
+        let Calibration::Start(_, level) = calibrations(&fake)[0] else {
+            panic!("no start: {:?}", calibrations(&fake));
+        };
+        assert!((level - 0.1).abs() < 1e-6, "{level}");
+    }
+
+    #[test]
+    fn the_sync_level_is_clamped() {
+        let mut controller = Controller::new(Err("not in tests".into()), no_devices, no_engine());
+        controller.set_sync_level_db(MIN_SYNC_LEVEL_DB - 10);
+        assert_eq!(controller.sync_level_db(), MIN_SYNC_LEVEL_DB);
+        controller.set_sync_level_db(MAX_SYNC_LEVEL_DB + 10);
+        assert_eq!(controller.sync_level_db(), MAX_SYNC_LEVEL_DB);
+    }
+
+    /// What the fake engines report: JBL and SONY playing and the given calibration.
+    fn set_calibration(fake: &Fake, run: u64, state: CalibrationState) {
+        let mut status = status_of(&[JBL, SONY], DeviceState::Playing);
+        status.calibration = CalibrationStatus { run, state };
+        *fake.status.lock().unwrap() = Some(status);
+    }
+
+    fn heard(latency_ms: f64, old_delay_ms: u32, new_delay_ms: u32) -> SpeakerCalibration {
+        SpeakerCalibration {
+            heard: Heard::Yes { latency_ms },
+            old_delay_ms,
+            new_delay_ms,
+        }
+    }
+
+    fn not_heard(reason: &str, delay_ms: u32) -> SpeakerCalibration {
+        SpeakerCalibration {
+            heard: Heard::No {
+                reason: reason.into(),
+            },
+            old_delay_ms: delay_ms,
+            new_delay_ms: delay_ms,
+        }
+    }
+
+    /// JBL lags 40 ms behind SONY, so SONY gets 40 ms of delay.
+    fn applied_result() -> CalibrationState {
+        CalibrationState::Done(CalibrationResult {
+            speakers: vec![heard(250.0, 0, 0), heard(210.0, 0, 40)],
+            applied: true,
+        })
+    }
+
+    /// JBL and SONY ticked and the microphone chosen, saved in a settings file, playing.
+    fn ready_to_sync_with_file(fake: &Arc<Fake>, path: &Path) -> Controller {
+        let mut controller = Controller::new(Ok(path.into()), same_devices, fake.start_engine());
+        controller.devices_arrived(Ok(devices()));
+        controller.set_speaker_enabled(JBL, true);
+        controller.set_speaker_enabled(SONY, true);
+        controller.choose_microphone(MIC.into());
+        controller.start();
+        controller
+    }
+
+    fn row_delays(controller: &Controller) -> Vec<u32> {
+        let rows = controller.speaker_rows().unwrap();
+        rows.iter().map(|row| row.delay_ms).collect()
+    }
+
+    #[test]
+    fn during_a_sync_its_progress_shows_and_changes_are_ignored() {
+        let fake = Arc::new(Fake::default());
+        set_calibration(&fake, 1, CalibrationState::Running { progress: 0.5 });
+        let mut controller = ready_to_sync(&fake);
+        controller.tick(Instant::now());
+        assert_eq!(controller.sync_progress(), Some(0.5));
+        assert_eq!(controller.sync_problem(), Some(SYNC_RUNNING));
+        controller.set_delay_ms(JBL, 120);
+        controller.set_volume_percent(JBL, 50);
+        controller.set_speaker_enabled(SONY, true);
+        controller.choose_source(Some(JBL.into()));
+        controller.choose_microphone(SONY.into());
+        controller.start_sync();
+        assert!(sets(&fake).is_empty(), "{:?}", sets(&fake));
+        assert!(calibrations(&fake).is_empty(), "{:?}", calibrations(&fake));
+        let rows = controller.speaker_rows().unwrap();
+        assert_eq!(row_names(&rows), [JBL, SONY]);
+        assert_eq!((rows[0].delay_ms, rows[0].volume_percent), (0, 100));
+        assert!(!rows[1].enabled);
+        assert_eq!(controller.microphone_picker().selected, Some(0));
+        assert_eq!(controller.source_picker().selected, 0);
+        assert_eq!(controller.playback(), Playback::Playing);
+        assert_eq!(fake.starts().len(), 1);
+    }
+
+    #[test]
+    fn a_requested_sync_counts_as_running_before_the_engine_shows_it() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_sync(&fake);
+        controller.tick(Instant::now());
+        controller.start_sync();
+        // The fake still reports run 0, as the engine does until it takes the request.
+        controller.tick(Instant::now() + STATUS_INTERVAL);
+        assert_eq!(controller.sync_progress(), Some(0.0));
+        controller.set_speaker_enabled(SONY, true);
+        assert_eq!(controller.playback(), Playback::Playing);
+        assert!(!controller.speaker_rows().unwrap()[1].enabled);
+        controller.start_sync();
+        assert_eq!(fake.starts().len(), 1);
+        assert_eq!(calibrations(&fake).len(), 1);
+    }
+
+    #[test]
+    fn an_applied_sync_updates_the_settings_and_saves_once() {
+        let dir = temp_dir("sync-applied");
+        let path = dir.join("settings.txt");
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_sync_with_file(&fake, &path);
+        controller.start_sync();
+        set_calibration(&fake, 1, applied_result());
+        let start = Instant::now();
+        controller.tick(start);
+        let saved = load_saved(&path);
+        // Read again on later ticks, the same result must not be saved again.
+        fs::remove_file(&path).unwrap();
+        controller.tick(start + STATUS_INTERVAL);
+        controller.tick(start + STATUS_INTERVAL * 2);
+        let saved_again = path.exists();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(row_delays(&controller), [0, 40]);
+        assert_eq!(
+            (saved.speaker(JBL).delay_ms, saved.speaker(SONY).delay_ms),
+            (0, 40)
+        );
+        assert!(!saved_again, "saved a second time");
+        assert!(!controller.syncing());
+        assert_eq!(controller.sync_problem(), None);
+    }
+
+    /// Runs one sync that ends in `state` and returns the settings file before and after.
+    fn file_around_a_sync(test: &str, state: CalibrationState) -> (Controller, String, String) {
+        let dir = temp_dir(test);
+        let path = dir.join("settings.txt");
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_sync_with_file(&fake, &path);
+        let before = fs::read_to_string(&path).unwrap();
+        controller.start_sync();
+        set_calibration(&fake, 1, state);
+        controller.tick(Instant::now());
+        let after = fs::read_to_string(&path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        (controller, before, after)
+    }
+
+    #[test]
+    fn a_sync_that_applied_nothing_changes_nothing_and_says_why() {
+        let state = CalibrationState::Done(CalibrationResult {
+            speakers: vec![heard(250.0, 30, 30), not_heard("too quiet", 0)],
+            applied: false,
+        });
+        let (controller, before, after) = file_around_a_sync("sync-not-applied", state);
+        assert_eq!(after, before);
+        assert_eq!(row_delays(&controller), [0, 0]);
+        assert_eq!(
+            controller.sync_outcome().last().map(String::as_str),
+            Some("Fewer than two speakers were heard, so every delay was kept.")
+        );
+    }
+
+    #[test]
+    fn a_sync_that_fails_as_it_starts_changes_nothing_and_says_why() {
+        // The engine moves from run 0 straight to a failed run 1 when, for example, the
+        // microphone cannot be opened.
+        let state = CalibrationState::Failed {
+            reason: "microphone not found".into(),
+        };
+        let (controller, before, after) = file_around_a_sync("sync-failed", state);
+        assert_eq!(after, before);
+        assert_eq!(
+            controller.sync_outcome(),
+            ["Sync did not finish: microphone not found. The delays were kept."]
+        );
+        assert!(!controller.syncing());
+    }
+
+    #[test]
+    fn the_outcome_shows_heard_and_not_heard_speakers() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_sync(&fake);
+        controller.start_sync();
+        let state = CalibrationState::Done(CalibrationResult {
+            speakers: vec![heard(212.34, 0, 0), not_heard("no test sound found", 0)],
+            applied: false,
+        });
+        set_calibration(&fake, 1, state);
+        controller.tick(Instant::now());
+        assert_eq!(
+            controller.sync_outcome(),
+            [
+                "Sync result:",
+                "  1. Headphones (JBL Flip 6)  latency 212.3 ms  delay 0 -> 0 ms",
+                "  2. Headphones (Sony SRS-XB13)  not heard: no test sound found  delay 0 -> 0 ms",
+                "Fewer than two speakers were heard, so every delay was kept.",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_outcome_stays_after_stop_until_the_next_sync_starts() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_sync(&fake);
+        controller.start_sync();
+        set_calibration(&fake, 1, applied_result());
+        controller.tick(Instant::now());
+        assert_eq!(controller.sync_outcome().len(), 3);
+        controller.stop();
+        wait_until(&mut controller, "stopped", is_stopped);
+        assert_eq!(controller.sync_outcome().len(), 3);
+        set_calibration(&fake, 0, CalibrationState::Idle);
+        controller.start();
+        controller.tick(Instant::now());
+        assert_eq!(controller.sync_outcome().len(), 3);
+        controller.start_sync();
+        assert!(controller.sync_outcome().is_empty());
+    }
+
+    #[test]
+    fn a_new_engine_does_not_apply_the_old_engines_result_again() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_play(&fake, same_devices);
+        controller.set_speaker_enabled(SONY, true);
+        controller.choose_microphone(MIC.into());
+        controller.start();
+        controller.start_sync();
+        set_calibration(&fake, 1, applied_result());
+        controller.tick(Instant::now());
+        assert_eq!(row_delays(&controller), [0, 40]);
+        controller.stop();
+        wait_until(&mut controller, "stopped", is_stopped);
+        controller.set_delay_ms(SONY, 100);
+        // The new engine counts its runs from 0 again.
+        set_calibration(&fake, 0, CalibrationState::Idle);
+        controller.start();
+        controller.tick(Instant::now());
+        assert_eq!(row_delays(&controller), [0, 100]);
+        // Its own first run is applied.
+        set_calibration(&fake, 1, applied_result());
+        controller.tick(Instant::now() + STATUS_INTERVAL);
+        assert_eq!(row_delays(&controller), [0, 40]);
+    }
+
+    #[test]
+    fn cancel_reaches_the_engine() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_sync(&fake);
+        controller.start_sync();
+        controller.cancel_sync();
+        assert_eq!(
+            calibrations(&fake),
+            [Calibration::Start(MIC.into(), 1.0), Calibration::Cancel]
+        );
     }
 }

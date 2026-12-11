@@ -20,6 +20,9 @@ const METER_WIDTH: f32 = 120.0;
 const DELAY_LABEL: &str = "Delay (ms)";
 const VOLUME_LABEL: &str = "Volume (%)";
 const LEVEL_LABEL: &str = "Level";
+const SYNC_LEVEL_LABEL: &str = "Test sound level (dB)";
+const SYNC_PROGRESS_LABEL: &str = "Sync progress";
+const SYNC_BUTTON: &str = "Sync with microphone";
 
 /// Opens the window and returns when it is closed.
 pub fn run(controller: Controller) -> Result<(), String> {
@@ -58,6 +61,8 @@ impl eframe::App for Window {
                     self.playback(ui);
                     ui.separator();
                     self.speaker_rows(ui);
+                    ui.separator();
+                    self.sync_panel(ui);
                     self.log(ui);
                 });
         });
@@ -77,12 +82,15 @@ impl Window {
                 ui.ctx().request_repaint();
             }
         });
-        for (index, choice) in picker.choices.iter().enumerate() {
-            let selected = index == picker.selected;
-            if ui.radio(selected, choice.label.as_str()).clicked() && !selected {
-                self.controller.choose_source(choice.source.clone());
+        // A sync sets the delays itself and a restart would end it, so no changes then.
+        ui.add_enabled_ui(!self.controller.syncing(), |ui| {
+            for (index, choice) in picker.choices.iter().enumerate() {
+                let selected = index == picker.selected;
+                if ui.radio(selected, choice.label.as_str()).clicked() && !selected {
+                    self.controller.choose_source(choice.source.clone());
+                }
             }
-        }
+        });
     }
 
     /// Start, or Stop while playing, and the source's state.
@@ -138,10 +146,12 @@ impl Window {
             return;
         }
         ui.label("Speakers:");
-        for row in rows {
-            // Ids by name, so a row that appears above during a drag does not end it.
-            ui.push_id(&row.name, |ui| self.speaker_row(ui, &row));
-        }
+        ui.add_enabled_ui(!self.controller.syncing(), |ui| {
+            for row in rows {
+                // Ids by name, so a row that appears above during a drag does not end it.
+                ui.push_id(&row.name, |ui| self.speaker_row(ui, &row));
+            }
+        });
     }
 
     /// The tick box and state; when ticked, also the sliders and, while playing, the meter.
@@ -183,6 +193,63 @@ impl Window {
                 level_meter(ui, level);
             }
         });
+    }
+
+    /// The microphone, the test sound level, the Sync button (progress and Cancel while it
+    /// runs) and what the last sync found.
+    fn sync_panel(&mut self, ui: &mut egui::Ui) {
+        let progress = self.controller.sync_progress();
+        ui.label("Sync with microphone: place the microphone where you listen.");
+        ui.add_enabled_ui(progress.is_none(), |ui| {
+            self.microphone_picker(ui);
+            let mut level_db = self.controller.sync_level_db();
+            let range = controller::MIN_SYNC_LEVEL_DB..=controller::MAX_SYNC_LEVEL_DB;
+            if ui
+                .add(egui::Slider::new(&mut level_db, range).text(SYNC_LEVEL_LABEL))
+                .changed()
+            {
+                self.controller.set_sync_level_db(level_db);
+            }
+        });
+        ui.horizontal(|ui| match progress {
+            Some(progress) => {
+                ui.add(
+                    egui::ProgressBar::new(progress)
+                        .desired_width(METER_WIDTH)
+                        .text(SYNC_PROGRESS_LABEL),
+                );
+                if ui.button("Cancel").clicked() {
+                    self.controller.cancel_sync();
+                }
+            }
+            None => {
+                let problem = self.controller.sync_problem();
+                if ui
+                    .add_enabled(problem.is_none(), egui::Button::new(SYNC_BUTTON))
+                    .clicked()
+                {
+                    self.controller.start_sync();
+                    ui.ctx().request_repaint();
+                }
+                if let Some(problem) = problem {
+                    ui.label(problem);
+                }
+            }
+        });
+        for line in self.controller.sync_outcome() {
+            ui.label(line.as_str());
+        }
+    }
+
+    fn microphone_picker(&mut self, ui: &mut egui::Ui) {
+        let picker = self.controller.microphone_picker();
+        ui.label("Microphone:");
+        for (index, choice) in picker.choices.iter().enumerate() {
+            let selected = picker.selected == Some(index);
+            if ui.radio(selected, choice.label.as_str()).clicked() && !selected {
+                self.controller.choose_microphone(choice.name.clone());
+            }
+        }
     }
 
     /// Oldest line first; stays at the newest line.

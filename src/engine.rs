@@ -255,7 +255,6 @@ impl Engine {
     }
 
     /// Stops a running calibration and restores every delay. Nothing happens if none runs.
-    #[allow(dead_code)] // for frontends; the CLI has no cancel command (quitting cancels)
     pub fn cancel_calibration(&self) {
         self.send(Message::CancelCalibration);
     }
