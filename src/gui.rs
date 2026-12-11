@@ -5,12 +5,21 @@ use std::time::Instant;
 
 use eframe::egui;
 
-use crate::controller::{self, Controller, Playback};
+use crate::MAX_VOLUME_PERCENT;
+use crate::controller::{self, Controller, Playback, SpeakerRow};
+use crate::speaker::MAX_DELAY_MS;
 
 const TITLE: &str = "amplify";
-const WINDOW_SIZE: [f32; 2] = [560.0, 560.0];
+/// Wide enough for a speaker's two sliders and its level meter on one line.
+const WINDOW_SIZE: [f32; 2] = [680.0, 560.0];
 /// The log shows about this many points of lines and scrolls for the rest.
 const LOG_HEIGHT: f32 = 140.0;
+/// Width of a level meter, so it does not take the rest of its line.
+const METER_WIDTH: f32 = 120.0;
+/// Names of the sliders and meters; UI Automation finds them by these.
+const DELAY_LABEL: &str = "Delay (ms)";
+const VOLUME_LABEL: &str = "Volume (%)";
+const LEVEL_LABEL: &str = "Level";
 
 /// Opens the window and returns when it is closed.
 pub fn run(controller: Controller) -> Result<(), String> {
@@ -104,7 +113,12 @@ impl Window {
             }
         });
         if let Some(source) = self.controller.source_status() {
-            ui.label(format!("Source: {source}"));
+            ui.horizontal(|ui| {
+                ui.label(format!("Source: {source}"));
+                if let Some(level) = self.controller.source_level() {
+                    level_meter(ui, level);
+                }
+            });
         }
     }
 
@@ -125,21 +139,50 @@ impl Window {
         }
         ui.label("Speakers:");
         for row in rows {
-            let label = if row.connected {
-                row.name.clone()
-            } else {
-                controller::not_connected_label(&row.name)
-            };
-            let mut enabled = row.enabled;
-            ui.horizontal(|ui| {
-                if ui.checkbox(&mut enabled, label).changed() {
-                    self.controller.set_speaker_enabled(&row.name, enabled);
-                }
-                if let Some(status) = &row.status {
-                    ui.label(status.as_str());
-                }
-            });
+            // Ids by name, so a row that appears above during a drag does not end it.
+            ui.push_id(&row.name, |ui| self.speaker_row(ui, &row));
         }
+    }
+
+    /// The tick box and state; when ticked, also the sliders and, while playing, the meter.
+    fn speaker_row(&mut self, ui: &mut egui::Ui, row: &SpeakerRow) {
+        let label = if row.connected {
+            row.name.clone()
+        } else {
+            controller::not_connected_label(&row.name)
+        };
+        let mut enabled = row.enabled;
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut enabled, label).changed() {
+                self.controller.set_speaker_enabled(&row.name, enabled);
+            }
+            if let Some(status) = &row.status {
+                ui.label(status.as_str());
+            }
+        });
+        if !row.enabled {
+            return;
+        }
+        ui.horizontal(|ui| {
+            let mut delay_ms = row.delay_ms;
+            let delay =
+                ui.add(egui::Slider::new(&mut delay_ms, 0..=MAX_DELAY_MS).text(DELAY_LABEL));
+            if delay.changed() {
+                self.controller.set_delay_ms(&row.name, delay_ms);
+            }
+            let mut percent = row.volume_percent;
+            let volume =
+                ui.add(egui::Slider::new(&mut percent, 0..=MAX_VOLUME_PERCENT).text(VOLUME_LABEL));
+            if volume.changed() {
+                self.controller.set_volume_percent(&row.name, percent);
+            }
+            if edit_finished(&delay) || edit_finished(&volume) {
+                self.controller.save();
+            }
+            if let Some(level) = row.level {
+                level_meter(ui, level);
+            }
+        });
     }
 
     /// Oldest line first; stays at the newest line.
@@ -157,4 +200,19 @@ impl Window {
                 }
             });
     }
+}
+
+/// A slider edit is finished when a drag ends, or when the value changed without a drag
+/// (keyboard, a typed number, UI Automation). The settings are saved then, not on every
+/// step of a drag.
+fn edit_finished(slider: &egui::Response) -> bool {
+    slider.drag_stopped() || (slider.changed() && !slider.dragged())
+}
+
+fn level_meter(ui: &mut egui::Ui, level: f32) {
+    ui.add(
+        egui::ProgressBar::new(level)
+            .desired_width(METER_WIDTH)
+            .text(LEVEL_LABEL),
+    );
 }

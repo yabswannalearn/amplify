@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 
 use crate::audio::DeviceList;
 use crate::engine::{Engine, EngineConfig, SpeakerConfig, Status};
+use crate::level::clamp_volume;
 use crate::profiles::{self, Settings};
+use crate::speaker::MAX_DELAY_MS;
 
 /// How often the device list is read again on its own.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
@@ -26,6 +28,8 @@ const QUERY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const STATUS_INTERVAL: Duration = Duration::from_millis(100);
 /// Lines kept in the log; older ones are dropped.
 const MAX_LOG_LINES: usize = 200;
+/// A level meter is empty at this peak level and below, and full at full scale.
+const LEVEL_FLOOR_DB: f32 = -60.0;
 
 /// Why Start is not possible.
 const WAITING_FOR_DEVICES: &str = "Waiting for the list of audio devices.";
@@ -39,11 +43,23 @@ pub type ListDevices = fn() -> Result<DeviceList, String>;
 /// so it must be able to move to a helper thread.
 pub trait RunningEngine: Send {
     fn status(&self) -> Status;
+    /// `speaker` is the index in the engine's config.
+    fn set_delay_ms(&self, speaker: usize, delay_ms: u32);
+    /// Slider position 0.0..=1.0.
+    fn set_volume(&self, speaker: usize, volume: f32);
 }
 
 impl RunningEngine for Engine {
     fn status(&self) -> Status {
         Engine::status(self)
+    }
+
+    fn set_delay_ms(&self, speaker: usize, delay_ms: u32) {
+        Engine::set_delay_ms(self, speaker, delay_ms);
+    }
+
+    fn set_volume(&self, speaker: usize, volume: f32) {
+        Engine::set_volume(self, speaker, volume);
     }
 }
 
@@ -85,15 +101,20 @@ pub struct SourcePicker {
     pub selected: usize,
 }
 
-/// One speaker tick box.
+/// One speaker tick box, with its saved delay and volume.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpeakerRow {
     /// Exact device name.
     pub name: String,
     pub enabled: bool,
     pub connected: bool,
+    pub delay_ms: u32,
+    /// 0 to 100.
+    pub volume_percent: u32,
     /// State in words while the row plays in the running engine, `None` otherwise.
     pub status: Option<String>,
+    /// Level meter fill (0.0..=1.0) while the row plays in the running engine.
+    pub level: Option<f32>,
 }
 
 pub struct Controller {
@@ -219,6 +240,12 @@ impl Controller {
         Some(format!("{}, {state}", source.name))
     }
 
+    /// The source's level meter fill while an engine runs, once its status is known.
+    pub fn source_level(&self) -> Option<f32> {
+        let status = self.engine.as_ref()?.status.as_ref()?;
+        Some(level_fraction(status.source.peak))
+    }
+
     /// Reads the device list again now, unless a query is already running.
     pub fn refresh(&mut self) {
         if self.query.is_none() {
@@ -247,6 +274,7 @@ impl Controller {
         if let Some(status) = self.engine.as_ref().and_then(|r| r.status.as_ref()) {
             for row in &mut rows {
                 row.status = speaker_status(status, &row.name);
+                row.level = speaker_level(status, &row.name);
             }
         }
         Some(rows)
@@ -270,13 +298,55 @@ impl Controller {
 
     /// Ticks or unticks a speaker. Saved at once.
     pub fn set_speaker_enabled(&mut self, name: &str, enabled: bool) {
-        self.settings
-            .speakers
-            .entry(name.to_string())
-            .or_default()
-            .enabled = enabled;
+        self.speaker_settings(name).enabled = enabled;
         self.save();
         self.restart_if_changed();
+    }
+
+    /// Sets a speaker's delay, clamped to 0..=`MAX_DELAY_MS`. Takes effect at once when the
+    /// speaker plays in the running engine. Not saved: call `save` when the edit is done.
+    pub fn set_delay_ms(&mut self, name: &str, delay_ms: u32) {
+        let delay_ms = delay_ms.min(MAX_DELAY_MS);
+        self.speaker_settings(name).delay_ms = delay_ms;
+        if let Some((engine, index)) = self.engine_speaker(name) {
+            engine.set_delay_ms(index, delay_ms);
+        }
+    }
+
+    /// Sets a speaker's volume, clamped to 0..=100 %. Like `set_delay_ms`.
+    pub fn set_volume_percent(&mut self, name: &str, percent: u32) {
+        let volume =
+            percent.min(crate::MAX_VOLUME_PERCENT) as f32 / crate::MAX_VOLUME_PERCENT as f32;
+        self.speaker_settings(name).volume = volume;
+        if let Some((engine, index)) = self.engine_speaker(name) {
+            engine.set_volume(index, volume);
+        }
+    }
+
+    /// Writes the settings file. A failure is reported in the log.
+    pub fn save(&mut self) {
+        let Some(path) = &self.settings_path else {
+            return;
+        };
+        if let Err(e) = profiles::save(path, &self.settings) {
+            self.add_message(format!("Could not save the settings: {e}"));
+        }
+    }
+
+    fn speaker_settings(&mut self, name: &str) -> &mut profiles::SpeakerSettings {
+        self.settings.speakers.entry(name.to_string()).or_default()
+    }
+
+    /// The running engine and the speaker's index in it, if the speaker plays there. The
+    /// index comes from the engine's own config: the rows may have changed since it started.
+    fn engine_speaker(&self, name: &str) -> Option<(&dyn RunningEngine, usize)> {
+        let running = self.engine.as_ref()?;
+        let index = running
+            .config
+            .speakers
+            .iter()
+            .position(|s| s.name == name)?;
+        Some((running.engine.as_ref(), index))
     }
 
     /// While an engine runs, its source counts: it keeps it for its whole run, even when
@@ -385,15 +455,6 @@ impl Controller {
         }
     }
 
-    fn save(&mut self) {
-        let Some(path) = &self.settings_path else {
-            return;
-        };
-        if let Err(e) = profiles::save(path, &self.settings) {
-            self.add_message(format!("Could not save the settings: {e}"));
-        }
-    }
-
     /// The same message twice in a row is shown once, so an error that repeats on every
     /// refresh does not fill the window.
     fn add_message(&mut self, message: String) {
@@ -488,8 +549,8 @@ fn source_picker(settings: &Settings, devices: Option<&DeviceList>) -> SourcePic
 }
 
 /// The current outputs except the source, in device-list order, then the ticked saved
-/// speakers that are not connected, by name. The source is never a row. Rows carry no
-/// state.
+/// speakers that are not connected, by name. The source is never a row. Rows carry their
+/// saved values but no state.
 fn speaker_rows(
     settings: &Settings,
     devices: &DeviceList,
@@ -501,10 +562,8 @@ fn speaker_rows(
         .iter()
         .filter(|name| !is_source(name))
         .map(|name| SpeakerRow {
-            name: name.clone(),
-            enabled: settings.speaker(name).enabled,
             connected: true,
-            status: None,
+            ..saved_row(settings, name)
         });
     let missing = settings
         .speakers
@@ -513,12 +572,25 @@ fn speaker_rows(
             saved.enabled && !devices.outputs.contains(name) && !is_source(name)
         })
         .map(|(name, _)| SpeakerRow {
-            name: name.clone(),
-            enabled: true,
             connected: false,
-            status: None,
+            ..saved_row(settings, name)
         });
     connected.chain(missing).collect()
+}
+
+/// A row with the speaker's saved values, kept in range whatever the file held. Not
+/// connected until the caller says otherwise.
+fn saved_row(settings: &Settings, name: &str) -> SpeakerRow {
+    let saved = settings.speaker(name);
+    SpeakerRow {
+        name: name.to_string(),
+        enabled: saved.enabled,
+        connected: false,
+        delay_ms: saved.delay_ms.min(MAX_DELAY_MS),
+        volume_percent: crate::percent(clamp_volume(saved.volume)),
+        status: None,
+        level: None,
+    }
 }
 
 /// Windows plays to its default output, so a source that is not the default output only
@@ -592,6 +664,22 @@ fn speaker_status(status: &Status, name: &str) -> Option<String> {
         crate::state_text(&speaker.state),
         speaker.xruns,
     ))
+}
+
+/// The level meter fill of the speaker `name` in the running engine, if it plays there.
+fn speaker_level(status: &Status, name: &str) -> Option<f32> {
+    let speaker = status.speakers.iter().find(|s| s.name == name)?;
+    Some(level_fraction(speaker.peak))
+}
+
+/// A peak (1.0 = full scale) as a level meter fill on a decibel scale: 0.0 at
+/// `LEVEL_FLOOR_DB` and below, 1.0 at full scale and above.
+fn level_fraction(peak: f32) -> f32 {
+    if peak.is_nan() || peak <= 0.0 {
+        return 0.0;
+    }
+    let db = 20.0 * peak.log10();
+    ((db - LEVEL_FLOOR_DB) / -LEVEL_FLOOR_DB).clamp(0.0, 1.0)
 }
 
 /// The dropout count is only worth showing once there are any.
@@ -688,6 +776,15 @@ mod tests {
         /// be interrupted.
         stop_gate: Mutex<()>,
         stopped: AtomicUsize,
+        /// Every delay and volume set on a running engine, in order.
+        sets: Mutex<Vec<Set>>,
+    }
+
+    /// One call that sets a value on a running engine: speaker index and value.
+    #[derive(Clone, Debug, PartialEq)]
+    enum Set {
+        Delay(usize, u32),
+        Volume(usize, f32),
     }
 
     impl Fake {
@@ -714,6 +811,22 @@ mod tests {
         fn status(&self) -> Status {
             let prepared = self.fake.status.lock().unwrap().clone();
             prepared.unwrap_or_else(|| status_of(&[], DeviceState::Connecting))
+        }
+
+        fn set_delay_ms(&self, speaker: usize, delay_ms: u32) {
+            self.fake
+                .sets
+                .lock()
+                .unwrap()
+                .push(Set::Delay(speaker, delay_ms));
+        }
+
+        fn set_volume(&self, speaker: usize, volume: f32) {
+            self.fake
+                .sets
+                .lock()
+                .unwrap()
+                .push(Set::Volume(speaker, volume));
         }
     }
 
@@ -864,7 +977,10 @@ mod tests {
                 name: "Headphones (JBL Charge 5)".into(),
                 enabled: true,
                 connected: false,
+                delay_ms: 0,
+                volume_percent: 100,
                 status: None,
+                level: None,
             })
         );
     }
@@ -1375,5 +1491,214 @@ mod tests {
         controller.start();
         drop(controller);
         assert_eq!(fake.stopped.load(Ordering::SeqCst), 1);
+    }
+
+    /// A settings file with JBL ticked at 120 ms and half volume.
+    fn jbl_settings_file(dir: &Path) -> PathBuf {
+        let path = dir.join("settings.txt");
+        fs::write(
+            &path,
+            format!("[speaker]\nname = {JBL}\ndelay_ms = 120\nvolume = 0.5\nenabled = true\n"),
+        )
+        .unwrap();
+        path
+    }
+
+    fn sets(fake: &Fake) -> Vec<Set> {
+        fake.sets.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn a_row_carries_its_saved_delay_and_volume() {
+        let dir = temp_dir("row-values");
+        let path = jbl_settings_file(&dir);
+        let mut controller = Controller::new(Ok(path), no_devices, no_engine());
+        controller.devices_arrived(Ok(devices()));
+        fs::remove_dir_all(&dir).unwrap();
+        let rows = controller.speaker_rows().unwrap();
+        assert_eq!((rows[0].delay_ms, rows[0].volume_percent), (120, 50));
+        assert_eq!((rows[1].delay_ms, rows[1].volume_percent), (0, 100));
+    }
+
+    #[test]
+    fn a_change_while_stopped_changes_the_row_but_not_the_file() {
+        let dir = temp_dir("change-unsaved");
+        let path = jbl_settings_file(&dir);
+        let mut controller = Controller::new(Ok(path.clone()), no_devices, no_engine());
+        controller.devices_arrived(Ok(devices()));
+        controller.set_delay_ms(JBL, 300);
+        controller.set_volume_percent(JBL, 80);
+        let saved = load_saved(&path);
+        fs::remove_dir_all(&dir).unwrap();
+        let row = &controller.speaker_rows().unwrap()[0];
+        assert_eq!((row.delay_ms, row.volume_percent), (300, 80));
+        assert_eq!(
+            (saved.speaker(JBL).delay_ms, saved.speaker(JBL).volume),
+            (120, 0.5)
+        );
+    }
+
+    #[test]
+    fn saving_writes_the_changed_values() {
+        let dir = temp_dir("change-saved");
+        let path = jbl_settings_file(&dir);
+        let mut controller = Controller::new(Ok(path.clone()), no_devices, no_engine());
+        controller.set_delay_ms(JBL, 300);
+        controller.set_volume_percent(JBL, 80);
+        controller.save();
+        let saved = load_saved(&path);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            saved.speaker(JBL),
+            SpeakerSettings {
+                delay_ms: 300,
+                volume: 0.8,
+                enabled: true
+            }
+        );
+        assert!(
+            controller.messages().is_empty(),
+            "{:?}",
+            controller.messages()
+        );
+    }
+
+    #[test]
+    fn a_failed_save_is_reported() {
+        let dir = temp_dir("save-fails");
+        // A file where the settings folder should be, so the folder cannot be made.
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, "").unwrap();
+        let mut controller =
+            Controller::new(Ok(blocker.join("settings.txt")), no_devices, no_engine());
+        controller.set_delay_ms(JBL, 120);
+        controller.save();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            controller.messages().len(),
+            1,
+            "{:?}",
+            controller.messages()
+        );
+        assert!(controller.messages()[0].starts_with("Could not save the settings"));
+    }
+
+    #[test]
+    fn delay_and_volume_are_clamped() {
+        let mut controller = Controller::new(Err("not in tests".into()), no_devices, no_engine());
+        controller.devices_arrived(Ok(devices()));
+        controller.set_delay_ms(JBL, MAX_DELAY_MS + 1);
+        controller.set_volume_percent(JBL, 150);
+        let row = &controller.speaker_rows().unwrap()[0];
+        assert_eq!((row.delay_ms, row.volume_percent), (MAX_DELAY_MS, 100));
+    }
+
+    #[test]
+    fn while_playing_a_change_reaches_the_engine_by_its_index() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_play(&fake, same_devices);
+        controller.set_speaker_enabled(SONY, true);
+        controller.start();
+        controller.set_delay_ms(SONY, 120);
+        controller.set_volume_percent(SONY, 50);
+        assert_eq!(fake.starts(), [[JBL, SONY]]);
+        assert_eq!(sets(&fake), [Set::Delay(1, 120), Set::Volume(1, 0.5)]);
+    }
+
+    #[test]
+    fn a_row_that_is_not_in_the_running_engine_reaches_no_engine() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_play(&fake, same_devices);
+        let gate = fake.stop_gate.lock().unwrap();
+        controller.start();
+        // Ticking restarts; until the old engine is gone, SONY plays nowhere.
+        controller.set_speaker_enabled(SONY, true);
+        controller.set_delay_ms(SONY, 120);
+        assert!(sets(&fake).is_empty(), "{:?}", sets(&fake));
+        drop(gate);
+        wait_until(&mut controller, "playing again", |c| {
+            is_playing(c) && fake.starts().len() == 2
+        });
+        // The new engine starts with the new delay instead.
+        let started = fake.started.lock().unwrap();
+        assert_eq!(started[1].speakers[1].name, SONY);
+        assert_eq!(started[1].speakers[1].delay_ms, 120);
+        assert!(sets(&fake).is_empty(), "{:?}", sets(&fake));
+    }
+
+    #[test]
+    fn an_unticked_row_reaches_no_engine() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_play(&fake, same_devices);
+        controller.start();
+        controller.set_delay_ms(SONY, 120);
+        controller.set_volume_percent(SONY, 50);
+        assert!(sets(&fake).is_empty(), "{:?}", sets(&fake));
+        assert_eq!(controller.speaker_rows().unwrap()[1].delay_ms, 120);
+    }
+
+    #[test]
+    fn a_slider_change_does_not_restart() {
+        let fake = Arc::new(Fake::default());
+        let mut controller = ready_to_play(&fake, same_devices);
+        controller.start();
+        controller.set_delay_ms(JBL, 120);
+        controller.set_volume_percent(JBL, 50);
+        controller.tick(Instant::now());
+        assert_eq!(controller.playback(), Playback::Playing);
+        assert_eq!(fake.starts().len(), 1);
+        assert_eq!(fake.stopped.load(Ordering::SeqCst), 0);
+    }
+
+    /// Peaks below full scale are not exact in `f32` decibels.
+    const LEVEL_TOLERANCE: f32 = 1e-4;
+
+    #[test]
+    fn level_is_full_at_full_scale_and_above() {
+        assert_eq!(level_fraction(1.0), 1.0);
+        assert_eq!(level_fraction(2.0), 1.0);
+    }
+
+    #[test]
+    fn level_is_empty_at_the_floor_and_below() {
+        assert!(level_fraction(0.001).abs() < LEVEL_TOLERANCE);
+        assert_eq!(level_fraction(0.0001), 0.0);
+    }
+
+    #[test]
+    fn level_is_empty_at_zero_and_for_nonsense() {
+        assert_eq!(level_fraction(0.0), 0.0);
+        assert_eq!(level_fraction(-0.5), 0.0);
+        assert_eq!(level_fraction(f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn level_is_half_at_minus_30_db() {
+        let minus_30_db = 10f32.powf(-30.0 / 20.0);
+        assert!((level_fraction(minus_30_db) - 0.5).abs() < LEVEL_TOLERANCE);
+    }
+
+    #[test]
+    fn levels_show_only_while_playing_in_the_running_engine() {
+        let fake = Arc::new(Fake::default());
+        let mut status = status_of(&[JBL], DeviceState::Playing);
+        status.speakers[0].peak = 1.0;
+        status.source.peak = 1.0;
+        *fake.status.lock().unwrap() = Some(status);
+        let mut controller = ready_to_play(&fake, same_devices);
+        let levels = |c: &Controller| -> Vec<Option<f32>> {
+            c.speaker_rows().unwrap().iter().map(|r| r.level).collect()
+        };
+        assert_eq!(levels(&controller), [None, None]);
+        assert_eq!(controller.source_level(), None);
+        controller.start();
+        controller.tick(Instant::now());
+        // SONY is not part of the engine.
+        assert_eq!(levels(&controller), [Some(1.0), None]);
+        assert_eq!(controller.source_level(), Some(1.0));
+        controller.stop();
+        wait_until(&mut controller, "stopped", is_stopped);
+        assert_eq!(levels(&controller), [None, None]);
+        assert_eq!(controller.source_level(), None);
     }
 }
